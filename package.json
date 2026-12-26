@@ -1,0 +1,50 @@
+{
+  "name": "newsbot-ts",
+  "version": "1.0.0",
+  "description": "NewsBot AI Lambdas in TypeScript (port of the Go version)",
+  "main": "index.js",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "score": "tsx src/cli/score.ts",
+    "admin": "tsx src/cli/admin.ts",
+    "pg:load": "tsx src/cli/pgLoad.ts",
+    "pg:compare": "tsx src/cli/pgCompare.ts",
+    "pg:up": "docker compose up -d",
+    "pg:down": "docker compose down",
+    "eval:search": "tsx src/cli/evalSearch.ts",
+    "eval:judge": "tsx src/cli/evalJudge.ts",
+    "report": "tsx src/cli/report.ts",
+    "poster": "tsx src/cli/poster.ts",
+    "fetch": "tsx src/cli/fetch.ts"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "private": "true",
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.8.0",
+    "@aws-sdk/client-dynamodb": "^3.1169.0",
+    "@aws-sdk/client-rds-data": "^3.1195.0",
+    "@aws-sdk/client-ssm": "^3.1169.0",
+    "@aws-sdk/lib-dynamodb": "^3.1169.0",
+    "@mozilla/readability": "^0.6.0",
+    "fast-xml-parser": "^5.12.2",
+    "linkedom": "^0.18.15",
+    "openai": "^7.57.0",
+    "pg": "^8.23.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/aws-lambda": "^8.10.164",
+    "@types/jsdom": "^30.0.0",
+    "@types/node": "^26.6.6",
+    "@types/pg": "^8.23.1",
+    "esbuild": "^0.25.12",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.12"
+  }
+}
