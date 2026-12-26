@@ -1,0 +1,396 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: NewsBot admin agent v1 (read-only, TypeScript)
+
+Parameters:
+  NewsTableName:
+    Type: String
+    Default: NewsbotData
+  StateTableName:
+    Type: String
+    Default: NewsbotState
+  TelegramChannelId:
+    Type: String
+    Default: "@acta_world_news"
+  AdminChatIds:
+    Type: String
+    Description: Comma-separated Telegram chat IDs allowed to use the bot
+  AdminWebhookSecret:
+    Type: String
+    NoEcho: true
+  DeepSeekApiUrl:
+    Type: String
+    Default: https://api.deepseek.com/anthropic
+  DeepSeekModel:
+    Type: String
+    Default: deepseek-flash
+  RdsClusterArn:
+    Type: String
+    Default: ""
+    Description: Aurora Serverless v2 cluster ARN (RDS Data API). Empty = semantic_search disabled
+  RdsSecretArn:
+    Type: String
+    Default: ""
+    Description: Secrets Manager ARN with the DB credentials for RDS Data API
+  RdsDatabase:
+    Type: String
+    Default: newsbot
+  FetchSchedule:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Enable the 25-minute NewsFetcher schedule (turn off the Go NewsFetcher first to avoid double writes)
+  ScoreSchedule:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Enable the 10-minute scoring schedule (turn off the Go scorer first to avoid double scoring)
+  PosterSchedule:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Enable the 15-minute Poster schedule (turn off Go poster first to avoid double posting)
+  CreateDatabase:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Create Aurora Serverless v2 pgvector cluster in this stack
+  DbVpcId:
+    Type: String
+    Default: vpc-REDACTED
+    Description: Default VPC us-east-1 (used when CreateDatabase=true)
+  DbSubnetIds:
+    Type: CommaDelimitedList
+    Default: subnet-REDACTED-1,subnet-REDACTED-2
+    Description: Default VPC subnets in two AZs
+  DbName:
+    Type: String
+    Default: newsbot
+  DbMasterUsername:
+    Type: String
+    Default: newsbotadmin
+
+Conditions:
+  HasRds: !Not [!Equals [!Ref RdsClusterArn, ""]]
+  CreateDb: !Equals [!Ref CreateDatabase, "true"]
+  UseDatabase: !Or [!Condition CreateDb, !Condition HasRds]
+  EnablePosterSchedule: !Equals [!Ref PosterSchedule, "true"]
+  EnableScoreSchedule: !Equals [!Ref ScoreSchedule, "true"]
+  EnableFetchSchedule: !Equals [!Ref FetchSchedule, "true"]
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Timeout: 30
+    MemorySize: 512
+
+Resources:
+  AdminAgentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: src/admin/webhook.handler
+      Environment:
+        Variables:
+          NEWS_TABLE: !Ref NewsTableName
+          STATE_TABLE: !Ref StateTableName
+          TELEGRAM_CHANNEL_ID: !Ref TelegramChannelId
+          ADMIN_CHAT_IDS: !Ref AdminChatIds
+          ADMIN_WEBHOOK_SECRET: !Ref AdminWebhookSecret
+          DEEPSEEK_API_URL: !Ref DeepSeekApiUrl
+          DEEPSEEK_MODEL: !Ref DeepSeekModel
+          RDS_CLUSTER_ARN: !If
+            - UseDatabase
+            - !If [CreateDb, !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:cluster:${NewsbotCluster}", !Ref RdsClusterArn]
+            - !Ref "AWS::NoValue"
+          RDS_SECRET_ARN: !If
+            - UseDatabase
+            - !If [CreateDb, !GetAtt [NewsbotCluster, MasterUserSecret.SecretArn], !Ref RdsSecretArn]
+            - !Ref "AWS::NoValue"
+          RDS_DATABASE: !If [UseDatabase, !If [CreateDb, !Ref DbName, !Ref RdsDatabase], !Ref "AWS::NoValue"]
+      Events:
+        Webhook:
+          Type: HttpApi
+          Properties:
+            Path: /admin/webhook
+            Method: POST
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref NewsTableName
+        - DynamoDBReadPolicy:
+            TableName: !Ref StateTableName
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource:
+                - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${NewsTableName}"
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource:
+                - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StateTableName}"
+        - SSMParameterReadPolicy:
+            ParameterName: newsbot/admin-bot-token
+        - SSMParameterReadPolicy:
+            ParameterName: newsbot/telegram-bot-token
+        - SSMParameterReadPolicy:
+            ParameterName: newsbot/deepseek-key
+        - SSMParameterReadPolicy:
+            ParameterName: newsbot/open-ai-key
+        - !If
+            - UseDatabase
+            - Statement:
+                - Effect: Allow
+                  Action:
+                    - rds-data:ExecuteStatement
+                    - rds-data:BatchExecuteStatement
+                  Resource:
+                    - !If [CreateDb, !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:cluster:${NewsbotCluster}", !Ref RdsClusterArn]
+                    - !If [CreateDb, !GetAtt [NewsbotCluster, MasterUserSecret.SecretArn], !Ref RdsSecretArn]
+                - Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                  Resource: !If [CreateDb, !GetAtt [NewsbotCluster, MasterUserSecret.SecretArn], !Ref RdsSecretArn]
+            - !Ref "AWS::NoValue"
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: false
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/admin/webhook.ts
+
+  PosterFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: src/lambdas/poster/handler.handler
+      Timeout: 60
+      MemorySize: 512
+      Environment:
+        Variables:
+          NEWS_TABLE: !Ref NewsTableName
+          STATE_TABLE: !Ref StateTableName
+          TELEGRAM_CHANNEL_ID: !Ref TelegramChannelId
+          DEEPSEEK_API_URL: !Ref DeepSeekApiUrl
+          DEEPSEEK_MODEL: !Ref DeepSeekModel
+          POSTED_PUBLISHED_AT_INDEX: PostedPublishedAtIndex
+          RDS_CLUSTER_ARN: !If
+            - UseDatabase
+            - !If [CreateDb, !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:cluster:${NewsbotCluster}", !Ref RdsClusterArn]
+            - !Ref "AWS::NoValue"
+          RDS_SECRET_ARN: !If
+            - UseDatabase
+            - !If [CreateDb, !GetAtt [NewsbotCluster, MasterUserSecret.SecretArn], !Ref RdsSecretArn]
+            - !Ref "AWS::NoValue"
+          RDS_DATABASE: !If [UseDatabase, !If [CreateDb, !Ref DbName, !Ref RdsDatabase], !Ref "AWS::NoValue"]
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref NewsTableName
+        - DynamoDBCrudPolicy:
+            TableName: !Ref StateTableName
+        - SSMParameterReadPolicy:
+            ParameterName: newsbot/telegram-bot-token
+        - SSMParameterReadPolicy:
+            ParameterName: newsbot/admin-bot-token
+        - SSMParameterReadPolicy:
+            ParameterName: newsbot/chat-id
+        - SSMParameterReadPolicy:
+            ParameterName: newsbot/deepseek-key
+        - SSMParameterReadPolicy:
+            ParameterName: newsbot/open-ai-key
+        - !If
+            - UseDatabase
+            - Statement:
+                - Effect: Allow
+                  Action:
+                    - rds-data:ExecuteStatement
+                    - rds-data:BatchExecuteStatement
+                  Resource:
+                    - !If [CreateDb, !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:cluster:${NewsbotCluster}", !Ref RdsClusterArn]
+                    - !If [CreateDb, !GetAtt [NewsbotCluster, MasterUserSecret.SecretArn], !Ref RdsSecretArn]
+                - Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                  Resource: !If [CreateDb, !GetAtt [NewsbotCluster, MasterUserSecret.SecretArn], !Ref RdsSecretArn]
+            - !Ref "AWS::NoValue"
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: false
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/lambdas/poster/handler.ts
+
+  FetchFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: src/lambdas/fetcher/handler.handler
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          NEWS_TABLE: !Ref NewsTableName
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource:
+                - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${NewsTableName}"
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: false
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/lambdas/fetcher/handler.ts
+
+  FetchScheduleRule:
+    Type: AWS::Events::Rule
+    Condition: EnableFetchSchedule
+    Properties:
+      ScheduleExpression: rate(25 minutes)
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt FetchFunction.Arn
+          Id: fetcher
+  FetchSchedulePermission:
+    Type: AWS::Lambda::Permission
+    Condition: EnableFetchSchedule
+    Properties:
+      FunctionName: !Ref FetchFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt FetchScheduleRule.Arn
+
+  ScoreFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: src/lambdas/openai/handler.handler
+      Timeout: 60
+      MemorySize: 512
+      Environment:
+        Variables:
+          NEWS_TABLE: !Ref NewsTableName
+          STATE_TABLE: !Ref StateTableName
+          TELEGRAM_CHANNEL_ID: !Ref TelegramChannelId
+          DEEPSEEK_API_URL: !Ref DeepSeekApiUrl
+          DEEPSEEK_MODEL: !Ref DeepSeekModel
+          POSTED_PUBLISHED_AT_INDEX: PostedPublishedAtIndex
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref NewsTableName
+        - DynamoDBReadPolicy:
+            TableName: !Ref StateTableName
+        - SSMParameterReadPolicy:
+            ParameterName: newsbot/deepseek-key
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: false
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/lambdas/openai/handler.ts
+
+  ScoreScheduleRule:
+    Type: AWS::Events::Rule
+    Condition: EnableScoreSchedule
+    Properties:
+      ScheduleExpression: rate(10 minutes)
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt ScoreFunction.Arn
+          Id: score
+  ScoreSchedulePermission:
+    Type: AWS::Lambda::Permission
+    Condition: EnableScoreSchedule
+    Properties:
+      FunctionName: !Ref ScoreFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ScoreScheduleRule.Arn
+
+  PosterScheduleRule:
+    Type: AWS::Events::Rule
+    Condition: EnablePosterSchedule
+    Properties:
+      ScheduleExpression: rate(15 minutes)
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt PosterFunction.Arn
+          Id: poster
+  PosterSchedulePermission:
+    Type: AWS::Lambda::Permission
+    Condition: EnablePosterSchedule
+    Properties:
+      FunctionName: !Ref PosterFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt PosterScheduleRule.Arn
+
+  NewsbotDbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Condition: CreateDb
+    Properties:
+      DBSubnetGroupDescription: Newsbot Aurora pgvector subnets
+      SubnetIds: !Ref DbSubnetIds
+
+  NewsbotDbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: CreateDb
+    Properties:
+      GroupDescription: Newsbot Aurora - Data API only, no inbound 5432
+      VpcId: !Ref DbVpcId
+
+  NewsbotCluster:
+    Type: AWS::RDS::DBCluster
+    Condition: CreateDb
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Engine: aurora-postgresql
+      DatabaseName: !Ref DbName
+      MasterUsername: !Ref DbMasterUsername
+      ManageMasterUserPassword: true
+      EnableHttpEndpoint: true
+      ServerlessV2ScalingConfiguration:
+        MinCapacity: 0
+        MaxCapacity: 1
+      StorageEncrypted: true
+      DeletionProtection: true
+      BackupRetentionPeriod: 1
+      DBSubnetGroupName: !Ref NewsbotDbSubnetGroup
+      VpcSecurityGroupIds:
+        - !Ref NewsbotDbSecurityGroup
+
+  NewsbotInstance:
+    Type: AWS::RDS::DBInstance
+    Condition: CreateDb
+    DeletionPolicy: Retain
+    Properties:
+      DBClusterIdentifier: !Ref NewsbotCluster
+      DBInstanceClass: db.serverless
+      Engine: aurora-postgresql
+      PubliclyAccessible: false
+
+Outputs:
+  WebhookUrl:
+    Description: Telegram webhook URL
+    Value: !Sub "https://${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com/admin/webhook"
+  FunctionName:
+    Value: !Ref AdminAgentFunction
+  ClusterArn:
+    Condition: UseDatabase
+    Value: !If [CreateDb, !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:cluster:${NewsbotCluster}", !Ref RdsClusterArn]
+  SecretArn:
+    Condition: UseDatabase
+    Value: !If [CreateDb, !GetAtt [NewsbotCluster, MasterUserSecret.SecretArn], !Ref RdsSecretArn]
