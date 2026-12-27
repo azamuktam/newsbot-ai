@@ -1,5 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
-import { DeleteCommand, PutCommand } from "@aws-sdk/lib-dynamodb";
+import { DeleteCommand, GetCommand, PutCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { runAgent } from "./agent.js";
 import { setArticleDecision } from "./db.js";
 import { getAdminBotToken, loadAdminConfig } from "./config.js";
@@ -16,6 +16,7 @@ export interface WebhookEvent {
 const OK = { statusCode: 200 };
 const UNAUTHORIZED = { statusCode: 401 };
 const UPDATE_TTL_SECONDS = 60 * 60 * 24;
+const STALE_UPDATE_CLAIM_MS = 2 * 60 * 1000;
 
 export const handler = async (event: WebhookEvent): Promise<{ statusCode: number }> => {
   const cfg = loadAdminConfig();
@@ -81,24 +82,60 @@ async function releaseUpdate(stateTable: string, updateId: number): Promise<void
   await ddb.send(new DeleteCommand({ TableName: stateTable, Key: { id: `tg_update:${updateId}` } }));
 }
 
+export function isStaleClaim(claimedAt: string | undefined, nowMs: number, staleMs = STALE_UPDATE_CLAIM_MS): boolean {
+  if (!claimedAt) return false;
+  const t = Date.parse(claimedAt);
+  return Number.isFinite(t) && nowMs - t > staleMs;
+}
+
 async function claimUpdate(stateTable: string, updateId: number): Promise<boolean> {
+  const now = new Date();
   try {
     await ddb.send(
       new PutCommand({
         TableName: stateTable,
         Item: {
           id: `tg_update:${updateId}`,
-          createdAt: new Date().toISOString(),
-          expirationTime: Math.floor(Date.now() / 1000) + UPDATE_TTL_SECONDS,
+          claimedAt: now.toISOString(),
+          createdAt: now.toISOString(),
+          expirationTime: Math.floor(now.getTime() / 1000) + UPDATE_TTL_SECONDS,
         },
         ConditionExpression: "attribute_not_exists(id)",
       }),
     );
     return true;
   } catch (err) {
-    if (err instanceof Error && err.name === "ConditionalCheckFailedException") return false;
-    console.warn("Update dedupe write failed, processing anyway:", err);
+    if (!(err instanceof Error) || err.name !== "ConditionalCheckFailedException") {
+      console.warn("Update dedupe write failed, processing anyway:", err);
+      return true;
+    }
+  }
+
+  // A duplicate arrived. If the previous claim is old, the earlier attempt was
+  // likely hard-killed after claiming; allow Telegram's retry to process it.
+  const existing = await ddb.send(new GetCommand({ TableName: stateTable, Key: { id: `tg_update:${updateId}` } }));
+  const item = existing.Item as { claimedAt?: string; createdAt?: string } | undefined;
+  const claimedAt = item?.claimedAt ?? item?.createdAt;
+  if (!isStaleClaim(claimedAt, now.getTime())) return false;
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: stateTable,
+        Key: { id: `tg_update:${updateId}` },
+        UpdateExpression: "SET claimedAt = :now, expirationTime = :exp",
+        ConditionExpression: "claimedAt = :old",
+        ExpressionAttributeValues: {
+          ":now": now.toISOString(),
+          ":old": claimedAt,
+          ":exp": Math.floor(now.getTime() / 1000) + UPDATE_TTL_SECONDS,
+        },
+      }),
+    );
+    console.log(`Reclaimed stale update ${updateId} from ${claimedAt}`);
     return true;
+  } catch (err) {
+    if (err instanceof Error && err.name === "ConditionalCheckFailedException") return false;
+    throw err;
   }
 }
 
