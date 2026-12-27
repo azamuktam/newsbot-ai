@@ -131,6 +131,16 @@ Resources:
                 - dynamodb:UpdateItem
               Resource:
                 - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StateTableName}"
+            - Effect: Allow
+              Action:
+                - logs:DescribeLogGroups
+              Resource:
+                - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:*"
+            - Effect: Allow
+              Action:
+                - logs:FilterLogEvents
+              Resource:
+                - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/newsbot-admin-*"
         - SSMParameterReadPolicy:
             ParameterName: newsbot/admin-bot-token
         - SSMParameterReadPolicy:

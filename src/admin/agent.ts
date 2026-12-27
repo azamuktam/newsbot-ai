@@ -7,14 +7,15 @@ import { Trace } from "../utils/trace.js"
 import { promptHash, toolsHash } from "../version.js"
 import { loadAdminConfig } from "./config.js"
 import { adminTools, isToolName, runTool, type ToolContext } from "./tools.js"
+import { RepeatGuard, budgetStopReason, MAX_STEPS, TOTAL_BUDGET_MS } from "./limits.js"
+import { DeadlineError } from "../utils/deadline.js"
 
-const MAX_STEPS = 8
-const TOTAL_BUDGET_MS = 26_000 // Lambda 30s; one budget for the whole run
 const MAX_TOOL_RESULT_CHARS = 4000
 
 const SYSTEM_PROMPT = `You are a read-only admin assistant for a Telegram news channel.
 You can inspect articles and channel state. You cannot modify anything.
 Use the tools when you need data. Do not guess article contents.
+For cost, latency, "what is taking much", "what is slow", or spend/error questions use usage_report.
 For "find the article about X" or "what did we post about X" use semantic_search first (hybrid keyword + meaning search with filters). Fall back to search_articles only if semantic_search is unavailable or returns nothing for an exact string. If a search returns nothing, retry once with a shorter keyword or fewer filters before saying it was not found.
 Always cite articles by the exact slug returned by a tool. Never invent or alter a slug, date, or link. When the answer is that nothing was found, do not cite any slug.
 Answer in the same language the admin writes in, briefly.
@@ -65,27 +66,48 @@ async function runAgentCore(input: AgentInput, trace: Trace): Promise<AgentRunRe
   const deadline = Date.now() + TOTAL_BUDGET_MS
   let usage = EMPTY_USAGE
   const seenSlugs = new Set<string>([...input.text.matchAll(SLUG_PATTERN)].map((m) => m[0]))
+  const repeatGuard = new RepeatGuard()
 
   for (let step = 1; step <= MAX_STEPS; step++) {
-    const response = await trace.span(`llm.step${step}`, () => withRetry(
-      () =>
-        withDeadline(remainingMs(deadline), (signal) =>
-          client.messages.create({
-            model: cfg.model,
-            max_tokens: 1024,
-            system: SYSTEM_PROMPT,
-            tools: adminTools,
-            tool_choice: { type: "auto" },
-            thinking: { type: "disabled" },
-            messages,
-          }, { signal }),
-        ),
-      {
-        retries: 2,
-        onRetry: (n, err, ms) =>
-          console.warn(`admin: transport retry ${n} in ${ms}ms: ${err instanceof Error ? err.message : err}`),
-      },
-    ))
+    const stopReason = budgetStopReason(cfg.model, usage)
+    if (stopReason) {
+      const reply = `Stopped early: ${stopReason}. Ask me to narrow the request or try again later.`
+      console.warn(`chat ${input.chatId} stopped: ${stopReason}`)
+      trace.emit({ chatId: input.chatId, steps: step - 1, model: cfg.model, promptHash: promptHash(SYSTEM_PROMPT), toolsHash: toolsHash(adminTools), usage, costUsd: estimateCost(cfg.model, usage), outcome: "exceeded_budget", reason: stopReason })
+      return { reply, steps: step - 1, usage, seenSlugs: [...seenSlugs] }
+    }
+
+    let response: Anthropic.Message
+    try {
+      response = await trace.span(`llm.step${step}`, () => withRetry(
+        () =>
+          withDeadline(remainingMs(deadline), (signal) =>
+            client.messages.create({
+              model: cfg.model,
+              max_tokens: 1024,
+              system: SYSTEM_PROMPT,
+              tools: adminTools,
+              tool_choice: { type: "auto" },
+              thinking: { type: "disabled" },
+              messages,
+            }, { signal }),
+          ),
+        {
+          retries: 2,
+          onRetry: (n, err, ms) =>
+            console.warn(`admin: transport retry ${n} in ${ms}ms: ${err instanceof Error ? err.message : err}`),
+        },
+      ))
+    } catch (err) {
+      const isDeadline =
+        err instanceof DeadlineError ||
+        (err instanceof Error && (err.name === "DeadlineError" || err.name === "AbortError"));
+      if (!isDeadline) throw err
+      const reply = "Stopped early: the time budget (26s) was reached. Try a simpler or more specific question."
+      console.warn(`chat ${input.chatId} stopped: time budget reached at step ${step}`)
+      trace.emit({ chatId: input.chatId, steps: step - 1, model: cfg.model, promptHash: promptHash(SYSTEM_PROMPT), toolsHash: toolsHash(adminTools), usage, costUsd: estimateCost(cfg.model, usage), outcome: "deadline" })
+      return { reply, steps: step - 1, usage, seenSlugs: [...seenSlugs] }
+    }
 
     usage = addUsage(usage, response.usage)
 
@@ -116,6 +138,12 @@ async function runAgentCore(input: AgentInput, trace: Trace): Promise<AgentRunRe
 
     const results: Anthropic.ToolResultBlockParam[] = []
     for (const call of toolCalls) {
+      if (repeatGuard.isRepeat(call.name, call.input)) {
+        const reply = `Stopped early: I repeated the same ${call.name} call without progress. Try a more specific question or different filters.`
+        console.warn(`chat ${input.chatId} stopped: repeated tool call ${call.name}`)
+        trace.emit({ chatId: input.chatId, steps: step, model: cfg.model, promptHash: promptHash(SYSTEM_PROMPT), toolsHash: toolsHash(adminTools), usage, costUsd: estimateCost(cfg.model, usage), outcome: "repeated_tool_call", tool: call.name })
+        return { reply, steps: step, usage, seenSlugs: [...seenSlugs] }
+      }
       const resultJson = await trace.span(`tool.${call.name}`, () => executeTool(ctx, call.name, call.input))
       for (const match of resultJson.matchAll(/"slug"\s*:\s*"([^"]+)"/g)) seenSlugs.add(match[1])
       results.push({
@@ -135,7 +163,12 @@ async function runAgentCore(input: AgentInput, trace: Trace): Promise<AgentRunRe
     `chat ${input.chatId} exceeded steps: ${formatUsage(usage)} cost=${formatCost(estimateCost(cfg.model, usage))}`,
   )
   trace.emit({ chatId: input.chatId, steps: MAX_STEPS, usage, costUsd: estimateCost(cfg.model, usage), outcome: "exceeded_steps" });
-  throw new Error(`admin agent exceeded ${MAX_STEPS} steps`)
+  return {
+    reply: `Stopped early: I reached the ${MAX_STEPS}-step limit without finishing. Try a narrower question.`,
+    steps: MAX_STEPS,
+    usage,
+    seenSlugs: [...seenSlugs],
+  };
 }
 
 async function executeTool(ctx: ToolContext, name: string, input: unknown): Promise<string> {

@@ -3,6 +3,7 @@ import { z } from "zod"
 import type { Article } from "../types.js"
 import { getArticle, getChannelState, listArticles, searchArticles } from "./db.js"
 import { semanticSearchAdmin } from "./semantic.js"
+import { getUsageReport } from "./usage.js"
 
 export interface ToolContext {
   newsTable: string
@@ -10,7 +11,14 @@ export interface ToolContext {
   channelId: string
 }
 
-export const toolNames = ["list_articles", "semantic_search", "search_articles", "get_article", "get_channel_state"] as const
+export const toolNames = [
+  "list_articles",
+  "semantic_search",
+  "search_articles",
+  "get_article",
+  "get_channel_state",
+  "usage_report",
+] as const
 export type ToolName = (typeof toolNames)[number]
 
 const toolNameSchema = z.enum(toolNames)
@@ -49,6 +57,10 @@ const getArticleInput = z.object({
 
 const getChannelStateInput = z.object({
   channelId: z.string().min(1).optional(),
+})
+
+const usageReportInput = z.object({
+  hours: z.number().int().min(1).max(72).optional(),
 })
 
 const LIST_CAP = 10
@@ -125,6 +137,17 @@ export const adminTools: Anthropic.Tool[] = [
     input_schema: {
       type: "object",
       properties: { channelId: { type: "string", description: "Defaults to the configured channel" } },
+    },
+  },
+  {
+    name: "usage_report",
+    description:
+      "Cost and latency report from Lambda traces. Use for questions like 'what is taking much?', 'what is slow?', 'how much did we spend?' or 'any errors?'. Returns trace count, total/avg cost, p50/p95 duration, errors, per-Lambda breakdown and average tool time.",
+    input_schema: {
+      type: "object",
+      properties: {
+        hours: { type: "integer", minimum: 1, maximum: 72, description: "Look back this many hours, default 24" },
+      },
     },
   },
 ]
@@ -212,6 +235,11 @@ export async function runTool(x: ToolContext, name: ToolName, input: unknown): P
           hasPrompt: Boolean(state.prompt),
         },
       }
+    }
+
+    case "usage_report": {
+      const { hours } = usageReportInput.parse(input)
+      return await getUsageReport(hours ?? 24)
     }
 
     default: {
