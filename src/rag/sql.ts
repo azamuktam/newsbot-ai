@@ -58,16 +58,36 @@ async function dataApiQuery(sqlText: string, params: unknown[]): Promise<QueryRe
   if (!dataClient) dataClient = new RDSDataClient({});
 
   const { sql, parameters } = rewritePlaceholders(sqlText, params);
-  const out = await dataClient.send(
-    new ExecuteStatementCommand({
-      resourceArn: process.env.RDS_CLUSTER_ARN,
-      secretArn: process.env.RDS_SECRET_ARN,
-      database: process.env.RDS_DATABASE,
-      sql,
-      parameters,
-      formatRecordsAs: "JSON",
-    }),
-  );
+  const command = new ExecuteStatementCommand({
+    resourceArn: process.env.RDS_CLUSTER_ARN,
+    secretArn: process.env.RDS_SECRET_ARN,
+    database: process.env.RDS_DATABASE,
+    sql,
+    parameters,
+    formatRecordsAs: "JSON",
+  });
+
+  // Aurora Serverless v2 scales to zero when idle. Data API returns
+  // DatabaseResumingException while it wakes up (~10-30s), so wait and retry
+  // instead of failing the tool call.
+  const maxResumeWaitMs = 25_000;
+  let waitedMs = 0;
+  let out;
+  for (;;) {
+    try {
+      out = await dataClient.send(command);
+      break;
+    } catch (err) {
+      const name = err instanceof Error ? err.name : "";
+      const message = err instanceof Error ? err.message : String(err);
+      const resuming =
+        name === "DatabaseResumingException" || /resuming after being auto-paused/i.test(message);
+      if (!resuming || waitedMs >= maxResumeWaitMs) throw err;
+      console.log(`Aurora resuming; waiting 2s (${waitedMs}ms waited so far)`);
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      waitedMs += 2000;
+    }
+  }
 
   if (out.formattedRecords) {
     return { rows: JSON.parse(out.formattedRecords) as Record<string, any>[] };
