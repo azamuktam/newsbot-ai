@@ -13,7 +13,7 @@ import { DeadlineError } from "../utils/deadline.js"
 
 const MAX_TOOL_RESULT_CHARS = 4000
 
-const SYSTEM_PROMPT = `You are a read-only admin assistant for a Telegram news channel.
+export const SYSTEM_PROMPT = `You are a read-only admin assistant for a Telegram news channel.
 You can inspect articles and channel state. You cannot modify anything.
 Use the tools when you need data. Do not guess article contents.
 For cost, latency, "what is taking much", "what is slow", or spend/error questions use usage_report.

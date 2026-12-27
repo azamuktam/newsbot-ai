@@ -23,7 +23,7 @@ export type ToolName = (typeof toolNames)[number]
 
 const toolNameSchema = z.enum(toolNames)
 
-const statusSchema = z.enum([
+export const statusSchema = z.enum([
   "draft",
   "scored",
   "confirmed",
@@ -32,18 +32,18 @@ const statusSchema = z.enum([
   "sent_confirm_failed",
 ])
 
-const listArticlesInput = z.object({
+export const listArticlesInput = z.object({
   status: statusSchema.optional(),
   limit: z.number().int().min(1).max(50).optional(),
 })
 
-const searchArticlesInput = z.object({
+export const searchArticlesInput = z.object({
   query: z.string().min(1),
   status: statusSchema.optional(),
   limit: z.number().int().min(1).max(20).optional(),
 })
 
-const semanticSearchInput = z.object({
+export const semanticSearchInput = z.object({
   query: z.string().min(1),
   category: z.string().min(1).optional(),
   days: z.number().int().min(1).max(3650).optional(),
@@ -51,15 +51,15 @@ const semanticSearchInput = z.object({
   limit: z.number().int().min(1).max(10).optional(),
 })
 
-const getArticleInput = z.object({
+export const getArticleInput = z.object({
   slug: z.string().min(1),
 })
 
-const getChannelStateInput = z.object({
+export const getChannelStateInput = z.object({
   channelId: z.string().min(1).optional(),
 })
 
-const usageReportInput = z.object({
+export const usageReportInput = z.object({
   hours: z.number().int().min(1).max(72).optional(),
 })
 

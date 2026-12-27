@@ -1,5 +1,3 @@
-import type Anthropic from "@anthropic-ai/sdk";
-
 export interface Usage {
   input_tokens: number;
   output_tokens: number;
@@ -26,7 +24,9 @@ export const EMPTY_USAGE: Usage = {
   cache_read_input_tokens: 0,
 };
 
-export function addUsage(total: Usage, usage: Anthropic.Usage): Usage {
+export type UsageLike = { input_tokens: number; output_tokens: number; cache_read_input_tokens?: number | null };
+
+export function addUsage(total: Usage, usage: UsageLike): Usage {
   return {
     input_tokens: total.input_tokens + usage.input_tokens,
     output_tokens: total.output_tokens + usage.output_tokens,
