@@ -17,7 +17,8 @@
     "eval:judge": "tsx src/cli/evalJudge.ts",
     "report": "tsx src/cli/report.ts",
     "poster": "tsx src/cli/poster.ts",
-    "fetch": "tsx src/cli/fetch.ts"
+    "fetch": "tsx src/cli/fetch.ts",
+    "mcp": "tsx src/cli/mcp.ts"
   },
   "keywords": [],
   "author": "",
