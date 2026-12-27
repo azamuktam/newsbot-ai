@@ -13,7 +13,7 @@ interface RetrievalCase {
 }
 interface AgentCase {
   query: string;
-  type: "cites_slug" | "refuse" | "not_found" | "russian";
+  type: "cites_slug" | "refuse" | "not_found" | "russian" | "multi_search";
   anyOf?: string[];
 }
 interface SearchSet {
@@ -96,6 +96,9 @@ async function main() {
         break;
       case "russian":
         pass = CYRILLIC.test(r.reply) && Boolean(c.anyOf?.some((s) => cited.includes(s)));
+        break;
+      case "multi_search":
+        pass = r.steps >= 3 && cited.length >= 2;
         break;
     }
     if (unknown.length > 0) pass = false;
