@@ -12,6 +12,7 @@ import { decidePost } from "./cooldown.js";
 import {
   claimConfirmedPosting,
   claimForPosting,
+  setArticleApproval,
   getArticleBySlug,
   getChannelState,
   getScoredUnpostedRecent,
@@ -162,7 +163,8 @@ export async function postUnpostedArticle(
 
     const channel = await getChannelState(cfg.stateTable, cfg.channelId);
 
-    if (!selected.headline || !selected.embedding) {
+    const hasAI = selected.enriched === true || Boolean(selected.headline && selected.embedding);
+    if (!hasAI) {
       await trace.span("enrich", () => enrichArticle(cfg, selected as Article, channel));
     }
 
@@ -194,7 +196,7 @@ export async function postUnpostedArticle(
       try {
         await trace.span("flag_review", () => flagForReview(cfg, selected as Article, channel, duplicate, caption));
       } catch (err) {
-        await updateArticleStatus(cfg.newsTable, selected.slug, "scored").catch(() => {});
+        await setArticleApproval(cfg.newsTable, selected.slug, "none", "scored").catch(() => {});
         claimed = false;
         throw err;
       }
@@ -324,7 +326,7 @@ async function flagForReview(
   const msg = article.thumbnail
     ? await sendTelegramPhoto(token, adminChatId, article.thumbnail, reviewCaption, { keyboard })
     : await sendTelegramMessage(token, adminChatId, reviewCaption, { keyboard });
-  await updateArticleStatus(cfg.newsTable, article.slug, "sent_for_confirmation");
+  await setArticleApproval(cfg.newsTable, article.slug, "pending", "sent_for_confirmation");
   console.log(`Flagged ${article.slug} for review (message ${msg.message_id}, duplicate ${duplicate.slug})`);
 }
 
@@ -357,6 +359,7 @@ export async function postConfirmedArticle(cfg: PosterConfig, slug: string): Pro
     );
     console.log(`Posted confirmed article ${slug} (message ${msg.message_id})`);
   } catch (err) {
+    await markArticlePostingFailed(cfg.newsTable, slug).catch(() => {});
     await updateArticleStatus(cfg.newsTable, slug, "sent_confirm_failed").catch((e) =>
       console.error(`Failed to mark ${slug} sent_confirm_failed:`, e),
     );

@@ -1,6 +1,6 @@
 import { GetCommand, QueryCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { ddb } from "../db/client.js";
-import type { Article, ArticleStatus, ChannelState } from "../types.js";
+import type { ApprovalStatus, Article, ArticleStatus, ChannelState } from "../types.js";
 import { rfc3339 } from "../utils/time.js";
 
 const RECENT_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -46,14 +46,17 @@ export async function markArticlePosted(tableName: string, slug: string, message
     new UpdateCommand({
       TableName: tableName,
       Key: { slug },
-      UpdateExpression: "SET posted = :p, messageId = :m, #st = :confirmed, updatedAt = :u",
-      ConditionExpression: "posted = :draft",
+      UpdateExpression:
+        "SET posted = :p, messageId = :m, #st = :confirmed, approval = :approved, enriched = :true, updatedAt = :u",
+      ConditionExpression: "posted = :posting",
       ExpressionAttributeNames: { "#st": "status" },
       ExpressionAttributeValues: {
         ":p": "posted",
-        ":draft": "draft",
+        ":posting": "posting",
         ":m": messageId,
         ":confirmed": "confirmed",
+        ":approved": "approved",
+        ":true": true,
         ":u": rfc3339(),
       },
     }),
@@ -66,14 +69,13 @@ export async function claimConfirmedPosting(tableName: string, slug: string): Pr
       new UpdateCommand({
         TableName: tableName,
         Key: { slug },
-        UpdateExpression: "SET #st = :posting, updatedAt = :u",
+        UpdateExpression: "SET posted = :posting, updatedAt = :u",
         ConditionExpression:
-          "#st = :confirmed AND posted = :draft AND (attribute_not_exists(messageId) OR messageId = :zero)",
-        ExpressionAttributeNames: { "#st": "status" },
+          "posted = :draft AND approval = :approved AND (attribute_not_exists(messageId) OR messageId = :zero)",
         ExpressionAttributeValues: {
           ":posting": "posting",
-          ":confirmed": "confirmed",
           ":draft": "draft",
+          ":approved": "approved",
           ":zero": 0,
           ":u": rfc3339(),
         },
@@ -92,8 +94,8 @@ export async function markArticlePostingFailed(tableName: string, slug: string):
       TableName: tableName,
       Key: { slug },
       UpdateExpression: "SET posted = :p, messageId = :m, updatedAt = :u",
-      ConditionExpression: "posted = :draft",
-      ExpressionAttributeValues: { ":p": "failed", ":m": 0, ":draft": "draft", ":u": rfc3339() },
+      ConditionExpression: "posted = :posting",
+      ExpressionAttributeValues: { ":p": "failed", ":m": 0, ":posting": "posting", ":u": rfc3339() },
     }),
   );
 }
@@ -104,13 +106,15 @@ export async function claimForPosting(tableName: string, slug: string): Promise<
       new UpdateCommand({
         TableName: tableName,
         Key: { slug },
-        UpdateExpression: "SET #st = :posting, updatedAt = :u",
-        ConditionExpression: "#st = :scored AND posted = :draft",
+        UpdateExpression: "SET posted = :posting, updatedAt = :u",
+        ConditionExpression:
+          "#st = :scored AND posted = :draft AND (attribute_not_exists(approval) OR approval = :none)",
         ExpressionAttributeNames: { "#st": "status" },
         ExpressionAttributeValues: {
           ":posting": "posting",
           ":scored": "scored",
           ":draft": "draft",
+          ":none": "none",
           ":u": rfc3339(),
         },
       }),
@@ -120,6 +124,29 @@ export async function claimForPosting(tableName: string, slug: string): Promise<
     if (err instanceof Error && err.name === "ConditionalCheckFailedException") return false;
     throw err;
   }
+}
+
+export async function setArticleApproval(
+  tableName: string,
+  slug: string,
+  approval: ApprovalStatus,
+  status?: ArticleStatus,
+): Promise<void> {
+  const update = status
+    ? "SET approval = :a, #st = :s, updatedAt = :u"
+    : "SET approval = :a, updatedAt = :u";
+  const values: Record<string, unknown> = { ":a": approval, ":u": rfc3339() };
+  const names: Record<string, string> | undefined = status ? { "#st": "status" } : undefined;
+  if (status) values[":s"] = status;
+  await ddb.send(
+    new UpdateCommand({
+      TableName: tableName,
+      Key: { slug },
+      UpdateExpression: update,
+      ExpressionAttributeNames: names,
+      ExpressionAttributeValues: values,
+    }),
+  );
 }
 
 export async function getArticleBySlug(tableName: string, slug: string): Promise<Article | null> {
@@ -153,15 +180,14 @@ export async function updateArticleAIFields(tableName: string, slug: string, fie
       TableName: tableName,
       Key: { slug },
       UpdateExpression:
-        "SET summary = :s, headline = :h, summaryRu = :sr, headlineRu = :hr, embedding = :e, #st = :st, updatedAt = :u",
-      ExpressionAttributeNames: { "#st": "status" },
+        "SET summary = :s, headline = :h, summaryRu = :sr, headlineRu = :hr, embedding = :e, enriched = :true, updatedAt = :u",
       ExpressionAttributeValues: {
         ":s": fields.summary,
         ":h": fields.headline,
         ":sr": fields.summaryRu,
         ":hr": fields.headlineRu,
         ":e": fields.embedding,
-        ":st": "confirmed",
+        ":true": true,
         ":u": rfc3339(),
       },
     }),

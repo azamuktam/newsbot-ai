@@ -293,6 +293,8 @@ export async function saveNewsItems(tableName: string, items: NewsItem[]): Promi
       link: item.link,
       posted: "draft",
       status: "draft",
+      enriched: false,
+      approval: "none",
       publishedAt: item.publishedAt.toISOString().slice(0, 19) + "Z",
       createdAt: now,
       updatedAt: now,

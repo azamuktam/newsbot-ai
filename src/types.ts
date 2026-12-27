@@ -8,7 +8,9 @@ export type ArticleStatus =
   | "sent_for_confirmation"
   | "sent_confirm_failed";
 
-export type PostingStatus = "draft" | "posted" | "failed";
+export type PostingStatus = "draft" | "posting" | "posted" | "failed";
+
+export type ApprovalStatus = "none" | "pending" | "approved" | "rejected";
 
 export interface Article {
   slug: string;
@@ -35,6 +37,8 @@ export interface Article {
   lastError?: string;
   lastErrorAt?: string;
   scoreAttempts?: number;
+  enriched?: boolean;
+  approval?: ApprovalStatus;
   scoreModel?: string;
   scorePromptHash?: string;
   scoredAt?: string;

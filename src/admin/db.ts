@@ -130,16 +130,24 @@ export async function getChannelState(stateTable: string, channelId: string): Pr
   return (out.Item as ChannelState | undefined) ?? null;
 }
 
-export async function setArticleStatus(tableName: string, slug: string, status: ArticleStatus): Promise<void> {
+export async function setArticleDecision(
+  tableName: string,
+  slug: string,
+  decision: "approved" | "rejected",
+): Promise<void> {
   const now = new Date().toISOString().slice(0, 19) + "Z";
   await ddb.send(
     new UpdateCommand({
       TableName: tableName,
       Key: { slug },
-      UpdateExpression: "SET #st = :s, updatedAt = :u",
+      UpdateExpression: "SET #st = :s, approval = :a, updatedAt = :u",
       ConditionExpression: "attribute_exists(slug)",
       ExpressionAttributeNames: { "#st": "status" },
-      ExpressionAttributeValues: { ":s": status, ":u": now },
+      ExpressionAttributeValues: {
+        ":s": decision === "approved" ? "confirmed" : "rejected",
+        ":a": decision,
+        ":u": now,
+      },
     }),
   );
 }

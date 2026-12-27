@@ -21,6 +21,7 @@ vi.mock("../src/poster/cooldown.js", () => ({ decidePost: vi.fn() }));
 vi.mock("../src/poster/db.js", () => ({
   claimConfirmedPosting: vi.fn(),
   claimForPosting: vi.fn(),
+  setArticleApproval: vi.fn(),
   getArticleBySlug: vi.fn(),
   getChannelState: vi.fn(),
   getScoredUnpostedRecent: vi.fn(),
@@ -43,6 +44,7 @@ import { decidePost } from "../src/poster/cooldown.js";
 import {
   claimForPosting,
   getChannelState,
+  setArticleApproval,
   getScoredUnpostedRecent,
   markArticlePosted,
   markArticlePostingFailed,
@@ -94,6 +96,7 @@ describe("postUnpostedArticle state transitions", () => {
     vi.mocked(updateLastPostedAt).mockResolvedValue(undefined);
     vi.mocked(markArticlePostingFailed).mockResolvedValue(undefined);
     vi.mocked(updateArticleStatus).mockResolvedValue(undefined);
+    vi.mocked(setArticleApproval).mockResolvedValue(undefined);
   });
 
   it("posts and marks posted on the happy path", async () => {
@@ -129,7 +132,7 @@ describe("postUnpostedArticle state transitions", () => {
     });
     const out = await postUnpostedArticle(cfg, "world");
     expect(out).toMatchObject({ kind: "flagged", duplicateSlug: "bbbbbbbbbbbb" });
-    expect(updateArticleStatus).toHaveBeenCalledWith("NewsbotData", "aaaaaaaaaaaa", "sent_for_confirmation");
+    expect(setArticleApproval).toHaveBeenCalledWith("NewsbotData", "aaaaaaaaaaaa", "pending", "sent_for_confirmation");
     expect(sendTelegramMessage).toHaveBeenCalledOnce();
     expect(markArticlePosted).not.toHaveBeenCalled();
     expect(recordCooldownBypass).not.toHaveBeenCalled();

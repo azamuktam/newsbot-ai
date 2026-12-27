@@ -1,7 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { DeleteCommand, PutCommand } from "@aws-sdk/lib-dynamodb";
 import { runAgent } from "./agent.js";
-import { setArticleStatus } from "./db.js";
+import { setArticleDecision } from "./db.js";
 import { getAdminBotToken, loadAdminConfig } from "./config.js";
 import { sendMessage, type TelegramUpdate } from "./telegram.js";
 import { answerCallbackQuery, removeKeyboard } from "../telegram/send.js";
@@ -128,7 +128,7 @@ async function handleCallbackQuery(
   }
 
   try {
-    await setArticleStatus(newsTable, slug, action === "confirm" ? "confirmed" : "rejected");
+    await setArticleDecision(newsTable, slug, action === "confirm" ? "approved" : "rejected");
   } catch (err) {
     console.error(`Callback ${action}:${slug} status update failed:`, err);
     await answerCallbackQuery(token, query.id, "Failed to update article");
