@@ -13,6 +13,7 @@ export interface TelegramSendResult {
 const TELEGRAM_API = "https://api.telegram.org";
 const MAX_TEXT = 4096;
 const MAX_CAPTION = 1024;
+const TELEGRAM_TIMEOUT_MS = 10_000;
 
 export function inlineKeyboard(rows: InlineButton[][]): { inline_keyboard: InlineButton[][] } {
   return { inline_keyboard: rows };
@@ -28,6 +29,7 @@ async function call(
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
   });
   const text = await res.text();
 
