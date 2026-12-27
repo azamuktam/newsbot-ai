@@ -280,6 +280,43 @@ Resources:
       Principal: events.amazonaws.com
       SourceArn: !GetAtt FetchScheduleRule.Arn
 
+  ReconcilerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: src/lambdas/reconciler/handler.handler
+      Timeout: 60
+      MemorySize: 256
+      Environment:
+        Variables:
+          NEWS_TABLE: !Ref NewsTableName
+      Events:
+        Schedule:
+          Type: Schedule
+          Properties:
+            Schedule: "rate(15 minutes)"
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref NewsTableName
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource:
+                - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${NewsTableName}"
+        - SSMParameterReadPolicy:
+            ParameterName: newsbot/admin-bot-token
+        - SSMParameterReadPolicy:
+            ParameterName: newsbot/chat-id
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: false
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - src/lambdas/reconciler/handler.ts
+
   ScoreFunction:
     Type: AWS::Serverless::Function
     Properties:
