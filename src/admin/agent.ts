@@ -8,6 +8,7 @@ import { promptHash, toolsHash } from "../version.js"
 import { loadAdminConfig } from "./config.js"
 import { adminTools, isToolName, runTool, type ToolContext } from "./tools.js"
 import { RepeatGuard, budgetStopReason, MAX_STEPS, TOTAL_BUDGET_MS } from "./limits.js"
+import { formatMemoryPrompt, getMemories } from "./memory.js"
 import { DeadlineError } from "../utils/deadline.js"
 
 const MAX_TOOL_RESULT_CHARS = 4000
@@ -62,6 +63,14 @@ async function runAgentCore(input: AgentInput, trace: Trace): Promise<AgentRunRe
     channelId: cfg.channelId,
   }
 
+  let systemPrompt = SYSTEM_PROMPT
+  try {
+    const memories = await getMemories(cfg.stateTable, String(input.chatId))
+    systemPrompt += formatMemoryPrompt(memories)
+  } catch (err) {
+    console.warn("Failed to load admin memories:", err)
+  }
+
   const messages: Anthropic.MessageParam[] = [{ role: "user", content: input.text }]
   const deadline = Date.now() + TOTAL_BUDGET_MS
   let usage = EMPTY_USAGE
@@ -73,7 +82,7 @@ async function runAgentCore(input: AgentInput, trace: Trace): Promise<AgentRunRe
     if (stopReason) {
       const reply = `Stopped early: ${stopReason}. Ask me to narrow the request or try again later.`
       console.warn(`chat ${input.chatId} stopped: ${stopReason}`)
-      trace.emit({ chatId: input.chatId, steps: step - 1, model: cfg.model, promptHash: promptHash(SYSTEM_PROMPT), toolsHash: toolsHash(adminTools), usage, costUsd: estimateCost(cfg.model, usage), outcome: "exceeded_budget", reason: stopReason })
+      trace.emit({ chatId: input.chatId, steps: step - 1, model: cfg.model, promptHash: promptHash(systemPrompt), toolsHash: toolsHash(adminTools), usage, costUsd: estimateCost(cfg.model, usage), outcome: "exceeded_budget", reason: stopReason })
       return { reply, steps: step - 1, usage, seenSlugs: [...seenSlugs] }
     }
 
@@ -85,7 +94,7 @@ async function runAgentCore(input: AgentInput, trace: Trace): Promise<AgentRunRe
             client.messages.create({
               model: cfg.model,
               max_tokens: 1024,
-              system: SYSTEM_PROMPT,
+              system: systemPrompt,
               tools: adminTools,
               tool_choice: { type: "auto" },
               thinking: { type: "disabled" },
@@ -105,7 +114,7 @@ async function runAgentCore(input: AgentInput, trace: Trace): Promise<AgentRunRe
       if (!isDeadline) throw err
       const reply = "Stopped early: the time budget (26s) was reached. Try a simpler or more specific question."
       console.warn(`chat ${input.chatId} stopped: time budget reached at step ${step}`)
-      trace.emit({ chatId: input.chatId, steps: step - 1, model: cfg.model, promptHash: promptHash(SYSTEM_PROMPT), toolsHash: toolsHash(adminTools), usage, costUsd: estimateCost(cfg.model, usage), outcome: "deadline" })
+      trace.emit({ chatId: input.chatId, steps: step - 1, model: cfg.model, promptHash: promptHash(systemPrompt), toolsHash: toolsHash(adminTools), usage, costUsd: estimateCost(cfg.model, usage), outcome: "deadline" })
       return { reply, steps: step - 1, usage, seenSlugs: [...seenSlugs] }
     }
 
@@ -132,7 +141,7 @@ async function runAgentCore(input: AgentInput, trace: Trace): Promise<AgentRunRe
       console.log(
         `chat ${input.chatId} done in ${step} step(s): ${formatUsage(usage)} cost=${formatCost(estimateCost(cfg.model, usage))}`,
       )
-      trace.emit({ chatId: input.chatId, steps: step, model: cfg.model, promptHash: promptHash(SYSTEM_PROMPT), toolsHash: toolsHash(adminTools), usage, costUsd: estimateCost(cfg.model, usage), replyChars: reply.length });
+      trace.emit({ chatId: input.chatId, steps: step, model: cfg.model, promptHash: promptHash(systemPrompt), toolsHash: toolsHash(adminTools), usage, costUsd: estimateCost(cfg.model, usage), replyChars: reply.length });
       return { reply, steps: step, usage, seenSlugs: [...seenSlugs] };
     }
 
@@ -141,7 +150,7 @@ async function runAgentCore(input: AgentInput, trace: Trace): Promise<AgentRunRe
       if (repeatGuard.isRepeat(call.name, call.input)) {
         const reply = `Stopped early: I repeated the same ${call.name} call without progress. Try a more specific question or different filters.`
         console.warn(`chat ${input.chatId} stopped: repeated tool call ${call.name}`)
-        trace.emit({ chatId: input.chatId, steps: step, model: cfg.model, promptHash: promptHash(SYSTEM_PROMPT), toolsHash: toolsHash(adminTools), usage, costUsd: estimateCost(cfg.model, usage), outcome: "repeated_tool_call", tool: call.name })
+        trace.emit({ chatId: input.chatId, steps: step, model: cfg.model, promptHash: promptHash(systemPrompt), toolsHash: toolsHash(adminTools), usage, costUsd: estimateCost(cfg.model, usage), outcome: "repeated_tool_call", tool: call.name })
         return { reply, steps: step, usage, seenSlugs: [...seenSlugs] }
       }
       const resultJson = await trace.span(`tool.${call.name}`, () => executeTool(ctx, call.name, call.input))

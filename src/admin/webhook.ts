@@ -2,6 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import { DeleteCommand, GetCommand, PutCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { runAgent } from "./agent.js";
 import { setArticleDecision } from "./db.js";
+import { forgetPreference, formatMemories, getMemories, parseMemoryCommand, rememberPreference } from "./memory.js";
 import { getAdminBotToken, loadAdminConfig } from "./config.js";
 import { sendMessage, type TelegramUpdate } from "./telegram.js";
 import { answerCallbackQuery, removeKeyboard } from "../telegram/send.js";
@@ -61,6 +62,13 @@ export const handler = async (event: WebhookEvent): Promise<{ statusCode: number
 
     const token = await getAdminBotToken();
 
+    const memoryCmd = parseMemoryCommand(text);
+    if (memoryCmd) {
+      const reply = await handleMemoryCommand(cfg.stateTable, chatId, memoryCmd);
+      await sendMessage(token, chatId, reply);
+      return OK;
+    }
+
     try {
       const reply = await runAgent({ chatId, text });
       await sendMessage(token, chatId, reply);
@@ -77,6 +85,29 @@ export const handler = async (event: WebhookEvent): Promise<{ statusCode: number
     throw err;
   }
 };
+
+async function handleMemoryCommand(
+  stateTable: string,
+  chatId: number,
+  cmd: ReturnType<typeof parseMemoryCommand>,
+): Promise<string> {
+  if (!cmd) return "";
+  if (cmd.action === "error") return cmd.message;
+  try {
+    if (cmd.action === "list") {
+      const memories = await getMemories(stateTable, chatId);
+      return `<b>Memories</b>\n${formatMemories(memories)}`;
+    }
+    if (cmd.action === "remember") {
+      await rememberPreference(stateTable, chatId, cmd.key, cmd.value);
+      return `Saved memory <code>${cmd.key}</code> = ${cmd.value}`;
+    }
+    const removed = await forgetPreference(stateTable, chatId, cmd.key);
+    return removed ? `Forgot <code>${cmd.key}</code>` : `No memory named <code>${cmd.key}</code>`;
+  } catch (err) {
+    return `Memory error: ${err instanceof Error ? err.message : String(err)}`;
+  }
+}
 
 async function releaseUpdate(stateTable: string, updateId: number): Promise<void> {
   await ddb.send(new DeleteCommand({ TableName: stateTable, Key: { id: `tg_update:${updateId}` } }));
