@@ -59,7 +59,7 @@ Key components:
 | Lambda latency (7-day CloudWatch, Go → TS) | scorer **2.56 s → 1.44 s avg**; poster max **48.6 s → 25.7 s** | `docs/testing-and-evidence.md` |
 | Admin agent evals | **6/6 cases**, **$0.0005–0.002 per question** | `docs/evals/stage2.md`, traces |
 | Custom loop vs LangGraph.js | equal quality/latency; custom **~18% cheaper** ($0.0054 vs $0.0064) | `docs/notes/4.9-langgraph-comparison.md` |
-| Unit tests | **70/70 pass** | `npm test` |
+| Unit tests | **79/79 pass** | `npm test` |
 
 ## Run locally
 
@@ -68,7 +68,7 @@ Requirements: Node.js 22+, Docker (for pgvector), AWS credentials with DynamoDB/
 ```bash
 npm install
 npm run typecheck        # npx tsc --noEmit
-npm test                 # vitest (70 tests, no AWS/network needed)
+npm test                 # vitest (79 tests, no AWS/network needed)
 npm run admin "show 3 draft articles"   # local admin agent run (needs env + SSM)
 
 docker compose up -d     # local pgvector on :5433

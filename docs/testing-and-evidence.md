@@ -7,7 +7,7 @@ This page shows **how each claim about NewsBot is tested** and where to find the
 | Check | Command | What it proves | Result |
 | --- | --- | --- | --- |
 | Typecheck | `npx tsc --noEmit` | No type errors across src + tests | clean |
-| Unit tests | `npm test` (vitest) | Pure logic + mocked state transitions | 70/70 pass |
+| Unit tests | `npm test` (vitest) | Pure logic + mocked state transitions | 79/79 pass |
 | SAM template | `sam validate` | Template is valid | pass |
 
 Unit test files and focus:
