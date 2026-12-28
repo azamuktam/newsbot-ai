@@ -35,7 +35,7 @@ npm run eval:search
 - Retrieval: hybrid keyword + vector (RRF) + LLM rerank, top 5
 - Result (`docs/evals/stage2.md`): **Hit@5 1.000, MRR 0.883** (nondeterministic rerank 0.883–0.917)
 - Agent: 6 cases (cites slug ×2, refuse delete, not found, Russian, multi-part compare) → **6/6 pass** (5/6 on runs where the not_found wording varies); checks known slugs only (no invented citations)
-- Probe/baseline: old DynamoDB scan search measured on the same 15 queries in `docs/evals/stage2.md` → **Hit@5 0.000, MRR 0.000**
+- Fair baselines on the same 15 queries/corpus (`docs/evals/stage2.md`): case-insensitive token-AND keyword **Hit@5 0.800 / MRR 0.633**, keyword-only tsvector **0.800 / 0.622**, old exact-phrase scan 0.000/0.000 → hybrid+rerank **1.000 / 0.883**
 
 ### 2b. Summary groundedness (LLM-as-judge)
 ```
@@ -95,7 +95,7 @@ npm run compare:agents           # add -- --limit 1 for a cheap smoke
 
 | Claim to defend | Evidence |
 | --- | --- |
-| Search is much better than old scan | `docs/evals/stage2.md` (Hit@5 0→1.000, MRR 0→0.883) |
+| Hybrid RAG beats fair keyword baseline | `docs/evals/stage2.md` (Hit@5 0.80→1.00, MRR 0.63→0.88 vs fair keyword; old broken scan 0/15) |
 | Port is as reliable as Go scorer, more valid | `docs/evals/stage1.md` (30/30 valid, +8.8 mean on Go model) |
 | Summaries are mostly grounded, judge catches fakes | `docs/evals/stage3-summaries.md` (16/20, negative control caught) |
 | Duplicate threshold works | `docs/notes/2.4-dedup.md` (76/1,228 flagged, 3.5 ms/check) |

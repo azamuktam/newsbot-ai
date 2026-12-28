@@ -51,3 +51,17 @@ Same 15 answerable queries, old path (`searchArticles`: scan 6 x 100 rows, case-
 | New hybrid + rerank + 0.45 filter | **1.000** | **0.883** |
 
 Every old query returned 0 rows: multi-word phrases never match as an exact substring, and even `ukraine` misses `Ukraine` (case-sensitive) plus the scan sees only ~600 of 38k rows.
+
+## Fair keyword baselines (same 15 queries, same loaded corpus, status=confirmed)
+
+A fair comparison should not rely only on the broken production scan (it required an exact case-sensitive whole phrase and read only part of the table). Fixed keyword-only baselines on the same corpus:
+
+| Search | Hit@5 | MRR |
+| --- | --- | --- |
+| Old production DynamoDB scan (exact phrase, case-sensitive, partial scan) | 0.000 | 0.000 |
+| Fair keyword: case-insensitive whole phrase (ILIKE) | 0.133 | 0.083 |
+| Fair keyword: case-insensitive all-token AND (ILIKE) | 0.800 | 0.633 |
+| Keyword-only tsvector (no dense, no rerank) | 0.800 | 0.622 |
+| Hybrid dense + keyword (RRF) + LLM rerank + 0.45 filter | **1.000** | **0.883** |
+
+Honest claim for CV: hybrid RAG improved over a fair keyword baseline **Hit@5 0.80 → 1.00, MRR 0.63 → 0.88** on this small 15-query set (labels are title-derived).

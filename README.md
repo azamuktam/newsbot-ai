@@ -52,7 +52,7 @@ Key components:
 
 | What | Result | Evidence |
 | --- | --- | --- |
-| Search vs old DynamoDB scan (15 queries) | **Hit@5 0.000 → 1.000**, MRR 0.000 → 0.883 | `docs/evals/stage2.md` |
+| Hybrid RAG vs fair keyword baseline (15 queries) | **Hit@5 0.80 → 1.00**, MRR 0.63 → 0.88 (old broken scan 0/15) | `docs/evals/stage2.md` |
 | Go → TS scoring parity (30 articles) | **30/30 schema-valid**, +8.8 mean score diff on Go's model | `docs/evals/stage1.md` |
 | Summary groundedness (LLM judge, 20 posts) | **16/20 grounded**, negative control caught | `docs/evals/stage3-summaries.md` |
 | Duplicate check (1,228 posts) | 76 flagged (6.2%), **3.5 ms/check** | `docs/notes/2.4-dedup.md` |
