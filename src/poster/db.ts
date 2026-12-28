@@ -126,6 +126,49 @@ export async function claimForPosting(tableName: string, slug: string): Promise<
   }
 }
 
+export async function markPendingReview(tableName: string, slug: string): Promise<void> {
+  await ddb.send(
+    new UpdateCommand({
+      TableName: tableName,
+      Key: { slug },
+      UpdateExpression: "SET posted = :draft, approval = :pending, #st = :sent, updatedAt = :u",
+      ConditionExpression: "posted = :posting",
+      ExpressionAttributeNames: { "#st": "status" },
+      ExpressionAttributeValues: {
+        ":draft": "draft",
+        ":posting": "posting",
+        ":pending": "pending",
+        ":sent": "sent_for_confirmation",
+        ":u": rfc3339(),
+      },
+    }),
+  );
+}
+
+export async function releasePostingClaim(
+  tableName: string,
+  slug: string,
+  approval: ApprovalStatus,
+  status: ArticleStatus,
+): Promise<void> {
+  await ddb.send(
+    new UpdateCommand({
+      TableName: tableName,
+      Key: { slug },
+      UpdateExpression: "SET posted = :draft, approval = :a, #st = :s, updatedAt = :u",
+      ConditionExpression: "posted = :posting",
+      ExpressionAttributeNames: { "#st": "status" },
+      ExpressionAttributeValues: {
+        ":draft": "draft",
+        ":posting": "posting",
+        ":a": approval,
+        ":s": status,
+        ":u": rfc3339(),
+      },
+    }),
+  );
+}
+
 export async function setArticleApproval(
   tableName: string,
   slug: string,

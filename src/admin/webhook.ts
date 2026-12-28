@@ -5,6 +5,7 @@ import { setArticleDecision } from "./db.js";
 import { forgetPreference, formatMemories, getMemories, parseMemoryCommand, rememberPreference } from "./memory.js";
 import { getAdminBotToken, loadAdminConfig } from "./config.js";
 import { sendMessage, type TelegramUpdate } from "./telegram.js";
+import { escapeHtml } from "../utils/html.js";
 import { answerCallbackQuery, removeKeyboard } from "../telegram/send.js";
 import { loadPosterConfig, postConfirmedArticle } from "../poster/poster.js";
 import { ddb } from "../db/client.js";
@@ -96,14 +97,16 @@ async function handleMemoryCommand(
   try {
     if (cmd.action === "list") {
       const memories = await getMemories(stateTable, chatId);
-      return `<b>Memories</b>\n${formatMemories(memories)}`;
+      return `<b>Memories</b>\n${escapeHtml(formatMemories(memories))}`;
     }
     if (cmd.action === "remember") {
       await rememberPreference(stateTable, chatId, cmd.key, cmd.value);
-      return `Saved memory <code>${cmd.key}</code> = ${cmd.value}`;
+      return `Saved memory <code>${escapeHtml(cmd.key)}</code> = ${escapeHtml(cmd.value)}`;
     }
     const removed = await forgetPreference(stateTable, chatId, cmd.key);
-    return removed ? `Forgot <code>${cmd.key}</code>` : `No memory named <code>${cmd.key}</code>`;
+    return removed
+      ? `Forgot <code>${escapeHtml(cmd.key)}</code>`
+      : `No memory named <code>${escapeHtml(cmd.key)}</code>`;
   } catch (err) {
     return `Memory error: ${err instanceof Error ? err.message : String(err)}`;
   }
@@ -154,7 +157,8 @@ async function claimUpdate(stateTable: string, updateId: number): Promise<boolea
         TableName: stateTable,
         Key: { id: `tg_update:${updateId}` },
         UpdateExpression: "SET claimedAt = :now, expirationTime = :exp",
-        ConditionExpression: "claimedAt = :old",
+        ConditionExpression:
+          "(attribute_exists(claimedAt) AND claimedAt = :old) OR (attribute_not_exists(claimedAt) AND createdAt = :old)",
         ExpressionAttributeValues: {
           ":now": now.toISOString(),
           ":old": claimedAt,

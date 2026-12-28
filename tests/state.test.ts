@@ -10,6 +10,8 @@ import {
   claimForPosting,
   markArticlePosted,
   markArticlePostingFailed,
+  markPendingReview,
+  releasePostingClaim,
   setArticleApproval,
 } from "../src/poster/db.js";
 
@@ -59,6 +61,28 @@ describe("explicit state transitions", () => {
     const input = sendMock.mock.calls[0][0].input;
     expect(input.ConditionExpression).toBe("posted = :posting");
     expect(input.ExpressionAttributeValues[":p"]).toBe("failed");
+  });
+
+  it("markPendingReview releases posting -> draft and sets pending approval", async () => {
+    await markPendingReview("NewsbotData", "aaaaaaaaaaaa");
+    const input = sendMock.mock.calls[0][0].input;
+    expect(input.ConditionExpression).toBe("posted = :posting");
+    expect(input.UpdateExpression).toContain("posted = :draft");
+    expect(input.ExpressionAttributeValues).toMatchObject({
+      ":pending": "pending",
+      ":sent": "sent_for_confirmation",
+    });
+  });
+
+  it("releasePostingClaim resets posting to draft with approval/status", async () => {
+    await releasePostingClaim("NewsbotData", "aaaaaaaaaaaa", "none", "scored");
+    const input = sendMock.mock.calls[0][0].input;
+    expect(input.ConditionExpression).toBe("posted = :posting");
+    expect(input.ExpressionAttributeValues).toMatchObject({
+      ":draft": "draft",
+      ":a": "none",
+      ":s": "scored",
+    });
   });
 
   it("setArticleApproval writes approval and optional status", async () => {

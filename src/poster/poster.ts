@@ -12,7 +12,8 @@ import { decidePost } from "./cooldown.js";
 import {
   claimConfirmedPosting,
   claimForPosting,
-  setArticleApproval,
+  markPendingReview,
+  releasePostingClaim,
   getArticleBySlug,
   getChannelState,
   getScoredUnpostedRecent,
@@ -114,6 +115,7 @@ export async function postUnpostedArticle(
   const trace = new Trace("post.article");
   let slug: string | undefined;
   let claimed = false;
+  let bypassed = false;
 
   try {
     const candidates = await trace.span("pick", () =>
@@ -138,6 +140,7 @@ export async function postUnpostedArticle(
         return { kind: "skipped", slug: candidate.slug, reason: decision.reason };
       }
       if (decision.bypassed) console.log(`Cooldown bypass eligible for ${candidate.slug} (score ${score})`);
+      bypassed = decision.bypassed;
 
       if (options.dryRun) {
         selected = candidate;
@@ -196,7 +199,7 @@ export async function postUnpostedArticle(
       try {
         await trace.span("flag_review", () => flagForReview(cfg, selected as Article, channel, duplicate, caption));
       } catch (err) {
-        await setArticleApproval(cfg.newsTable, selected.slug, "none", "scored").catch(() => {});
+        await releasePostingClaim(cfg.newsTable, selected.slug, "none", "scored").catch(() => {});
         claimed = false;
         throw err;
       }
@@ -237,7 +240,7 @@ export async function postUnpostedArticle(
     await updateLastPostedAt(cfg.stateTable, channel.id, new Date()).catch((err) =>
       console.error(`Failed to update lastPostedAt for ${channel.id}:`, err),
     );
-    if (score > 80) {
+    if (bypassed) {
       await recordCooldownBypass(cfg.stateTable, channel.id, new Date()).catch((err) =>
         console.error(`Failed to record cooldown bypass for ${channel.id}:`, err),
       );
@@ -249,7 +252,7 @@ export async function postUnpostedArticle(
       score,
       outcome: "posted",
       messageId: msg.message_id,
-      bypassed: score > 80,
+      bypassed,
     });
     console.log(`Posted ${selected.slug} to ${channel.id} (score ${score}, message ${msg.message_id})`);
     return { kind: "posted", slug: selected.slug, messageId: msg.message_id, score };
@@ -326,7 +329,7 @@ async function flagForReview(
   const msg = article.thumbnail
     ? await sendTelegramPhoto(token, adminChatId, article.thumbnail, reviewCaption, { keyboard })
     : await sendTelegramMessage(token, adminChatId, reviewCaption, { keyboard });
-  await setArticleApproval(cfg.newsTable, article.slug, "pending", "sent_for_confirmation");
+  await markPendingReview(cfg.newsTable, article.slug);
   console.log(`Flagged ${article.slug} for review (message ${msg.message_id}, duplicate ${duplicate.slug})`);
 }
 
@@ -342,22 +345,18 @@ export async function postConfirmedArticle(cfg: PosterConfig, slug: string): Pro
     console.log(`Article ${slug} is already being posted or already posted, skipping`);
     return;
   }
+  const channel = await getChannelState(cfg.stateTable, cfg.channelId);
+  const token = await getSecret("/newsbot/telegram-bot-token", "TELEGRAM_BOT_TOKEN");
+  const caption = buildCaption(
+    article.headline ?? article.title,
+    article.summary ?? article.description,
+    channel,
+  );
+  let msg;
   try {
-    const channel = await getChannelState(cfg.stateTable, cfg.channelId);
-    const token = await getSecret("/newsbot/telegram-bot-token", "TELEGRAM_BOT_TOKEN");
-    const caption = buildCaption(
-      article.headline ?? article.title,
-      article.summary ?? article.description,
-      channel,
-    );
-    const msg = article.thumbnail
+    msg = article.thumbnail
       ? await sendTelegramPhoto(token, channel.id, article.thumbnail, caption)
       : await sendTelegramMessage(token, channel.id, caption);
-    await markPostedWithRetry(cfg.newsTable, article.slug, msg.message_id);
-    await updateLastPostedAt(cfg.stateTable, channel.id, new Date()).catch((err) =>
-      console.error(`Failed to update lastPostedAt for ${channel.id}:`, err),
-    );
-    console.log(`Posted confirmed article ${slug} (message ${msg.message_id})`);
   } catch (err) {
     await markArticlePostingFailed(cfg.newsTable, slug).catch(() => {});
     await updateArticleStatus(cfg.newsTable, slug, "sent_confirm_failed").catch((e) =>
@@ -365,6 +364,19 @@ export async function postConfirmedArticle(cfg: PosterConfig, slug: string): Pro
     );
     throw err;
   }
+  // Message is live: never mark the article failed from here on.
+  try {
+    await markPostedWithRetry(cfg.newsTable, article.slug, msg.message_id);
+  } catch (err) {
+    console.error(
+      `CRITICAL: posted confirmed ${slug} as message ${msg.message_id} but failed to mark it posted in DynamoDB:`,
+      err,
+    );
+  }
+  await updateLastPostedAt(cfg.stateTable, channel.id, new Date()).catch((err) =>
+    console.error(`Failed to update lastPostedAt for ${channel.id}:`, err),
+  );
+  console.log(`Posted confirmed article ${slug} (message ${msg.message_id})`);
 }
 
 function requireEnv(name: string): string {

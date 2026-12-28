@@ -28,8 +28,9 @@ describe("MCP server (read-only)", () => {
     });
   });
 
-  it("returns null for notifications", async () => {
+  it("returns null for any notification (no id)", async () => {
     expect(await handleMcpRequest({ jsonrpc: "2.0", method: "notifications/initialized" }, ctx)).toBeNull();
+    expect(await handleMcpRequest({ jsonrpc: "2.0", method: "notifications/progress" }, ctx)).toBeNull();
   });
 
   it("rejects unknown methods with -32601 and unknown tools with -32602", async () => {

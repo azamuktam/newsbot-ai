@@ -9,7 +9,7 @@ import { addUsage, EMPTY_USAGE, estimateCost, type Usage as CostUsage } from "..
 import { Trace } from "../../utils/trace.js";
 import { loadAdminConfig } from "../config.js";
 import { SYSTEM_PROMPT } from "../agent.js";
-import { RepeatGuard, budgetStopReason, MAX_STEPS } from "../limits.js";
+import { RepeatGuard, budgetStopReason, MAX_STEPS, TOTAL_BUDGET_MS } from "../limits.js";
 import { formatMemoryPrompt, getMemories } from "../memory.js";
 import {
   adminTools,
@@ -120,9 +120,17 @@ export async function runLangGraphAgent(input: { chatId: number; text: string })
   }
 
   const repeatGuard = new RepeatGuard();
+  const deadline = Date.now() + TOTAL_BUDGET_MS;
+  const initialSlugs = [...input.text.matchAll(SLUG_PATTERN)].map((m) => m[0]);
 
   const graph = new StateGraph(AgentState)
     .addNode("agent", async (state) => {
+      if (Date.now() >= deadline) {
+        return {
+          messages: [new AIMessage("Stopped early: the time budget (26s) was reached. Try a simpler or more specific question.")],
+          steps: state.steps + 1,
+        };
+      }
       const stopReason = budgetStopReason(cfg.model, state.usage);
       if (stopReason) {
         return {
@@ -189,7 +197,7 @@ export async function runLangGraphAgent(input: { chatId: number; text: string })
     .compile();
 
   const finalState = await graph.invoke(
-    { messages: [new HumanMessage(input.text)], steps: 0 },
+    { messages: [new HumanMessage(input.text)], steps: 0, seenSlugs: initialSlugs },
     { recursionLimit: 30, configurable: { thread_id: `lg:${input.chatId}:${Date.now()}` } },
   );
 

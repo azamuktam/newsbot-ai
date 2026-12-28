@@ -129,6 +129,7 @@ Resources:
               Action:
                 - dynamodb:PutItem
                 - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
               Resource:
                 - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${StateTableName}"
             - Effect: Allow
@@ -141,6 +142,7 @@ Resources:
                 - logs:FilterLogEvents
               Resource:
                 - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/newsbot-admin-*"
+                - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/newsbot-admin-*:*"
         - SSMParameterReadPolicy:
             ParameterName: newsbot/admin-bot-token
         - SSMParameterReadPolicy:

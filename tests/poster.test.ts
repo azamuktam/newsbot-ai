@@ -21,6 +21,8 @@ vi.mock("../src/poster/cooldown.js", () => ({ decidePost: vi.fn() }));
 vi.mock("../src/poster/db.js", () => ({
   claimConfirmedPosting: vi.fn(),
   claimForPosting: vi.fn(),
+  markPendingReview: vi.fn(),
+  releasePostingClaim: vi.fn(),
   setArticleApproval: vi.fn(),
   getArticleBySlug: vi.fn(),
   getChannelState: vi.fn(),
@@ -36,14 +38,18 @@ vi.mock("../src/telegram/send.js", () => ({
   sendTelegramPhoto: vi.fn(),
 }));
 
-import { postUnpostedArticle, type PosterConfig } from "../src/poster/poster.js";
+import { postConfirmedArticle, postUnpostedArticle, type PosterConfig } from "../src/poster/poster.js";
 import { getSecret } from "../src/secrets.js";
 import { findRecentDuplicate } from "../src/dedup/pgDedup.js";
 import { recordCooldownBypass } from "../src/db/state.js";
 import { decidePost } from "../src/poster/cooldown.js";
 import {
+  claimConfirmedPosting,
   claimForPosting,
+  getArticleBySlug,
   getChannelState,
+  markPendingReview,
+  releasePostingClaim,
   setArticleApproval,
   getScoredUnpostedRecent,
   markArticlePosted,
@@ -97,6 +103,9 @@ describe("postUnpostedArticle state transitions", () => {
     vi.mocked(markArticlePostingFailed).mockResolvedValue(undefined);
     vi.mocked(updateArticleStatus).mockResolvedValue(undefined);
     vi.mocked(setArticleApproval).mockResolvedValue(undefined);
+    vi.mocked(markPendingReview).mockResolvedValue(undefined);
+    vi.mocked(releasePostingClaim).mockResolvedValue(undefined);
+    vi.mocked(claimConfirmedPosting).mockResolvedValue(true);
   });
 
   it("posts and marks posted on the happy path", async () => {
@@ -132,7 +141,7 @@ describe("postUnpostedArticle state transitions", () => {
     });
     const out = await postUnpostedArticle(cfg, "world");
     expect(out).toMatchObject({ kind: "flagged", duplicateSlug: "bbbbbbbbbbbb" });
-    expect(setArticleApproval).toHaveBeenCalledWith("NewsbotData", "aaaaaaaaaaaa", "pending", "sent_for_confirmation");
+    expect(markPendingReview).toHaveBeenCalledWith("NewsbotData", "aaaaaaaaaaaa");
     expect(sendTelegramMessage).toHaveBeenCalledOnce();
     expect(markArticlePosted).not.toHaveBeenCalled();
     expect(recordCooldownBypass).not.toHaveBeenCalled();
@@ -171,11 +180,71 @@ describe("postUnpostedArticle state transitions", () => {
     expect(recordCooldownBypass).toHaveBeenCalledOnce();
   });
 
+  it("does not record bypass when score > 80 but cooldown had already elapsed", async () => {
+    vi.mocked(getScoredUnpostedRecent).mockResolvedValue([{ ...article, score: 90 }] as never);
+    vi.mocked(decidePost).mockResolvedValue({ skip: false, bypassed: false, reason: "elapsed" } as never);
+    const out = await postUnpostedArticle(cfg, "world");
+    expect(out.kind).toBe("posted");
+    expect(recordCooldownBypass).not.toHaveBeenCalled();
+  });
+
+  it("releases posting claim to draft on review send failure", async () => {
+    vi.mocked(findRecentDuplicate).mockResolvedValue({
+      slug: "bbbbbbbbbbbb",
+      title: "Old",
+      publishedAt: "2026-01-01T00:00:00Z",
+      similarity: 0.9,
+    });
+    vi.mocked(sendTelegramMessage).mockRejectedValue(new Error("review send failed"));
+    await expect(postUnpostedArticle(cfg, "world")).rejects.toThrow("review send failed");
+    expect(releasePostingClaim).toHaveBeenCalledWith("NewsbotData", "aaaaaaaaaaaa", "none", "scored");
+    expect(markArticlePostingFailed).not.toHaveBeenCalled();
+  });
+
   it("does not record bypass if the high-score post fails", async () => {
     vi.mocked(getScoredUnpostedRecent).mockResolvedValue([{ ...article, score: 90 }] as never);
     vi.mocked(decidePost).mockResolvedValue({ skip: false, bypassed: true, reason: "bypass" } as never);
     vi.mocked(sendTelegramMessage).mockRejectedValue(new Error("telegram down"));
     await expect(postUnpostedArticle(cfg, "world")).rejects.toThrow("telegram down");
     expect(recordCooldownBypass).not.toHaveBeenCalled();
+  });
+});
+
+describe("postConfirmedArticle failure handling", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(getSecret).mockResolvedValue("token");
+    vi.mocked(getArticleBySlug).mockResolvedValue({
+      ...article,
+      status: "confirmed",
+      approval: "approved",
+    } as never);
+    vi.mocked(getChannelState).mockResolvedValue({ id: "@acta_world_news", name: "World" } as never);
+    vi.mocked(claimConfirmedPosting).mockResolvedValue(true);
+    vi.mocked(sendTelegramMessage).mockResolvedValue({ message_id: 99 });
+    vi.mocked(markArticlePosted).mockResolvedValue(undefined);
+    vi.mocked(markArticlePostingFailed).mockResolvedValue(undefined);
+    vi.mocked(updateArticleStatus).mockResolvedValue(undefined);
+    vi.mocked(updateLastPostedAt).mockResolvedValue(undefined);
+  });
+
+  it("marks failed when the Telegram send itself fails", async () => {
+    vi.mocked(sendTelegramMessage).mockRejectedValue(new Error("tg down"));
+    await expect(postConfirmedArticle(cfg, "aaaaaaaaaaaa")).rejects.toThrow("tg down");
+    expect(markArticlePostingFailed).toHaveBeenCalledWith("NewsbotData", "aaaaaaaaaaaa");
+    expect(updateArticleStatus).toHaveBeenCalledWith("NewsbotData", "aaaaaaaaaaaa", "sent_confirm_failed");
+  });
+
+  it("does not mark failed when only bookkeeping fails after a successful send", async () => {
+    vi.mocked(markArticlePosted).mockRejectedValue(new Error("ddb down"));
+    await expect(postConfirmedArticle(cfg, "aaaaaaaaaaaa")).resolves.toBeUndefined();
+    expect(markArticlePostingFailed).not.toHaveBeenCalled();
+    expect(updateArticleStatus).not.toHaveBeenCalled();
+  });
+
+  it("returns without posting when the claim is lost (double click)", async () => {
+    vi.mocked(claimConfirmedPosting).mockResolvedValue(false);
+    await postConfirmedArticle(cfg, "aaaaaaaaaaaa");
+    expect(sendTelegramMessage).not.toHaveBeenCalled();
   });
 });

@@ -27,7 +27,7 @@ export type MemoryCommand =
 export function parseMemoryCommand(text: string): MemoryCommand | null {
   const trimmed = text.trim();
   if (trimmed === "/memories" || trimmed === "/memory") return { action: "list" };
-  if (trimmed.startsWith("/remember")) {
+  if (/^\/remember(\s|$)/.test(trimmed)) {
     const rest = trimmed.slice("/remember".length).trim();
     const m = rest.match(/^([A-Za-z0-9_]+)\s*[:=]\s*(.+)$/s);
     if (!m) {
@@ -41,7 +41,7 @@ export function parseMemoryCommand(text: string): MemoryCommand | null {
     if (!value) return { action: "error", message: "Value is empty." };
     return { action: "remember", key, value };
   }
-  if (trimmed.startsWith("/forget")) {
+  if (/^\/forget(\s|$)/.test(trimmed)) {
     const key = trimmed.slice("/forget".length).trim().toLowerCase();
     if (!KEY_RE.test(key)) return { action: "error", message: "Usage: /forget key" };
     return { action: "forget", key };

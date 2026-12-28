@@ -44,6 +44,8 @@ describe("admin memory commands", () => {
     expect(parseMemoryCommand("/forget bad-key")).toMatchObject({ action: "error" });
     expect(parseMemoryCommand("/forget style")).toEqual({ action: "forget", key: "style" });
     expect(parseMemoryCommand("/memories")).toEqual({ action: "list" });
+    expect(parseMemoryCommand("/forgetfoo")).toBeNull();
+    expect(parseMemoryCommand("/rememberfoo = bar")).toBeNull();
   });
 
   it("caps value length at 500", () => {

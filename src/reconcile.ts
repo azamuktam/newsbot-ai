@@ -43,7 +43,7 @@ export async function reconcileStaleClaims(
             TableName: newsTable,
             Key: { slug },
             UpdateExpression:
-              "SET posted = :failed, lastError = :e, updatedAt = :u",
+              "SET posted = :failed, lastError = :e, lastErrorAt = :u, updatedAt = :u",
             ConditionExpression: "posted = :posting AND updatedAt = :old",
             ExpressionAttributeValues: {
               ":failed": "failed",
@@ -89,7 +89,7 @@ export async function reconcileStaleClaims(
           new UpdateCommand({
             TableName: newsTable,
             Key: { slug },
-            UpdateExpression: "SET #st = :draft, lastError = :e, updatedAt = :u",
+            UpdateExpression: "SET #st = :draft, lastError = :e, lastErrorAt = :u, updatedAt = :u",
             ConditionExpression: "#st = :scoring AND updatedAt = :old",
             ExpressionAttributeNames: { "#st": "status" },
             ExpressionAttributeValues: {

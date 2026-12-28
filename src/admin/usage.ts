@@ -110,24 +110,43 @@ function round(n: number): number {
 
 const LOG_PREFIX = "/aws/lambda/newsbot-admin-";
 
-export async function getUsageReport(hours = 24, client?: CloudWatchLogsClient): Promise<UsageSummary & { hours: number }> {
+export async function getUsageReport(
+  hours = 24,
+  client?: CloudWatchLogsClient,
+  budgetMs = 15_000,
+): Promise<UsageSummary & { hours: number; truncated: boolean }> {
+  const started = Date.now();
+  const timeLeft = () => budgetMs - (Date.now() - started);
   const cw = client ?? new CloudWatchLogsClient({});
   const startTime = Date.now() - hours * 60 * 60 * 1000;
   const groups: string[] = [];
+  let truncated = false;
   let nextToken: string | undefined;
   do {
+    if (timeLeft() <= 0) {
+      truncated = true;
+      break;
+    }
     const out = await cw.send(
       new DescribeLogGroupsCommand({ logGroupNamePrefix: LOG_PREFIX, nextToken }),
     );
     for (const g of out.logGroups ?? []) if (g.logGroupName) groups.push(g.logGroupName);
     nextToken = out.nextToken;
-  } while (nextToken);
+  } while (nextToken && groups.length < 20);
 
   const traces: TraceLine[] = [];
   for (const logGroupName of groups) {
+    if (timeLeft() <= 0) {
+      truncated = true;
+      break;
+    }
     let token: string | undefined;
     let pages = 0;
     do {
+      if (timeLeft() <= 0) {
+        truncated = true;
+        break;
+      }
       const out = await cw.send(
         new FilterLogEventsCommand({
           logGroupName,
@@ -143,8 +162,8 @@ export async function getUsageReport(hours = 24, client?: CloudWatchLogsClient):
       }
       token = out.nextToken;
       pages++;
-    } while (token && pages < 5);
+    } while (token && pages < 4);
   }
 
-  return { hours, ...aggregateUsage(traces) };
+  return { hours, truncated, ...aggregateUsage(traces) };
 }

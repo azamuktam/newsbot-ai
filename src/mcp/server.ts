@@ -36,6 +36,10 @@ export async function handleMcpRequest(
   if (request.jsonrpc !== "2.0" || typeof request.method !== "string") {
     return error(id, -32600, "Invalid Request");
   }
+  // JSON-RPC notifications have no id and never get a response.
+  if (request.id === undefined && request.method?.startsWith("notifications/")) {
+    return null;
+  }
 
   switch (request.method) {
     case "initialize":
@@ -78,7 +82,7 @@ export async function handleMcpRequest(
         if (err instanceof Error && err.name === "ZodError") {
           return error(id, -32602, `Invalid arguments: ${message}`);
         }
-        if (err instanceof Error && (err.name === "ZodError" || message.startsWith("Error:"))) {
+        if (message.startsWith("Error:")) {
           return error(id, -32602, message);
         }
         return error(id, -32000, `Tool failed: ${message}`);

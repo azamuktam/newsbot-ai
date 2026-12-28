@@ -8,16 +8,19 @@ const ctx: ToolContext = {
   channelId: process.env.TELEGRAM_CHANNEL_ID ?? "@acta_world_news",
 };
 
+let queue: Promise<void> = Promise.resolve();
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on("line", async (line) => {
+rl.on("line", (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
-  let response;
-  try {
-    const request = JSON.parse(trimmed);
-    response = await handleMcpRequest(request, ctx);
-  } catch {
-    response = { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } };
-  }
-  if (response) process.stdout.write(JSON.stringify(response) + "\n");
+  queue = queue.then(async () => {
+    let response;
+    try {
+      const request = JSON.parse(trimmed);
+      response = await handleMcpRequest(request, ctx);
+    } catch {
+      response = { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } };
+    }
+    if (response) process.stdout.write(JSON.stringify(response) + "\n");
+  });
 });
