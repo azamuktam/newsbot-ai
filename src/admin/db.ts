@@ -5,26 +5,28 @@ import type { Article, ArticleStatus, ChannelState } from "../types.js";
 
 export interface ListArticlesOptions {
   status?: ArticleStatus;
+  posted?: "draft" | "posted" | "failed" | "all";
   limit?: number;
 }
 
 const INDEX_NAME = "PostedPublishedAtIndex";
 const LIST_PAGE_SIZE = 100;
 
-export async function listArticles(tableName: string, options: ListArticlesOptions = {}): Promise<Article[]> {
-  const limit = Math.min(options.limit ?? 20, 50);
-  const maxPages = 5;
-
+async function queryPostedPartition(
+  tableName: string,
+  posted: "draft" | "posted" | "failed",
+  status: ArticleStatus | undefined,
+  limit: number,
+  maxPages: number,
+): Promise<Article[]> {
   const names: Record<string, string> = {};
-  const values: Record<string, unknown> = { ":p": "draft" };
+  const values: Record<string, unknown> = { ":p": posted };
   let filter: string | undefined;
-
-  if (options.status) {
+  if (status) {
     names["#status"] = "status";
-    values[":status"] = options.status;
+    values[":status"] = status;
     filter = "#status = :status";
   }
-
   const articles: Article[] = [];
   let startKey: Record<string, unknown> | undefined;
 
@@ -42,13 +44,32 @@ export async function listArticles(tableName: string, options: ListArticlesOptio
         ExclusiveStartKey: startKey,
       }),
     );
-
     articles.push(...((out.Items ?? []) as Article[]));
     startKey = out.LastEvaluatedKey as Record<string, unknown> | undefined;
     if (!startKey) break;
   }
+  return articles;
+}
 
-  return articles.slice(0, limit);
+export async function listArticles(tableName: string, options: ListArticlesOptions = {}): Promise<Article[]> {
+  const limit = Math.min(options.limit ?? 20, 50);
+  const posted = options.posted ?? "draft";
+  const maxPages = 5;
+
+  if (posted !== "all") {
+    const rows = await queryPostedPartition(tableName, posted, options.status, limit, maxPages);
+    return rows.slice(0, limit);
+  }
+
+  const partitions = await Promise.all(
+    (["draft", "posted", "failed"] as const).map((p) =>
+      queryPostedPartition(tableName, p, options.status, limit, maxPages),
+    ),
+  );
+  return partitions
+    .flat()
+    .sort((a, b) => (b.publishedAt ?? "").localeCompare(a.publishedAt ?? ""))
+    .slice(0, limit);
 }
 
 export interface SearchArticlesOptions {

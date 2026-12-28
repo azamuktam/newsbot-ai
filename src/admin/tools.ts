@@ -34,6 +34,7 @@ export const statusSchema = z.enum([
 
 export const listArticlesInput = z.object({
   status: statusSchema.optional(),
+  posted: z.enum(["draft", "posted", "failed", "all"]).optional(),
   limit: z.number().int().min(1).max(50).optional(),
 })
 
@@ -71,7 +72,7 @@ export const adminTools: Anthropic.Tool[] = [
   {
     name: "list_articles",
     description:
-      "List recent articles from the news table. Optionally filter by status. Returns compact rows (no full text).",
+      "List recent articles from the news table. Optionally filter by workflow status and posting state. Returns compact rows (no full text). Default shows drafts only.",
     input_schema: {
       type: "object",
       properties: {
@@ -79,6 +80,11 @@ export const adminTools: Anthropic.Tool[] = [
           type: "string",
           enum: ["draft", "scored", "confirmed", "rejected", "sent_for_confirmation", "sent_confirm_failed"],
           description: "Only return articles with this status",
+        },
+        posted: {
+          type: "string",
+          enum: ["draft", "posted", "failed", "all"],
+          description: "Posting state filter: draft (default), posted, failed, or all (merges draft/posted/failed, newest first)",
         },
         limit: { type: "integer", minimum: 1, maximum: 50, description: "Max rows, default 20" },
       },
