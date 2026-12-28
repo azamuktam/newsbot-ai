@@ -1,5 +1,6 @@
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
+import { Agent } from "undici";
 import { Readability } from "@mozilla/readability";
 import { parseHTML } from "linkedom";
 
@@ -23,19 +24,49 @@ function isPrivateIpv4(ip: string): boolean {
   );
 }
 
-function isPrivateIp(ip: string): boolean {
-  const family = isIP(ip);
-  if (family === 4) return isPrivateIpv4(ip);
-  if (family === 6) {
-    const lower = ip.toLowerCase();
-    if (lower === "::" || lower === "::1") return true;
-    if (lower.startsWith("::ffff:")) return isPrivateIpv4(lower.slice(7));
-    return lower.startsWith("fc") || lower.startsWith("fd") || lower.startsWith("fe80");
+function isPrivateIpv6(ip: string): boolean {
+  const lower = ip.toLowerCase();
+  if (lower === "::" || lower === "::1") return true;
+  if (lower.startsWith("::ffff:")) return isPrivateIpv4(lower.slice(7));
+  if (lower.startsWith("::")) {
+    // IPv4-compatible forms like ::127.0.0.1 or ::7f00:1
+    const rest = lower.slice(2);
+    if (rest.includes(".")) return isPrivateIpv4(rest);
+    const parts = rest.split(":");
+    const hi = Number.parseInt(parts[0] || "0", 16);
+    const lo = Number.parseInt(parts[1] || "0", 16);
+    if (Number.isFinite(hi) && Number.isFinite(lo)) {
+      const v4 = `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
+      return isPrivateIpv4(v4);
+    }
+    return true;
   }
+  const first = Number.parseInt(lower.split(":")[0] || "0", 16);
+  if (!Number.isFinite(first)) return true;
+  // fc00::/7 unique local
+  if ((first & 0xfe00) === 0xfc00) return true;
+  // fe80::/10 link-local (fe80-febf), fec0::/10 site-local
+  if ((first & 0xffc0) === 0xfe80) return true;
+  if ((first & 0xffc0) === 0xfec0) return true;
+  // ff00::/8 multicast
+  if ((first & 0xff00) === 0xff00) return true;
+  return false;
+}
+
+export function isPrivateIp(ip: string): boolean {
+  const bare = ip.startsWith("[") && ip.endsWith("]") ? ip.slice(1, -1) : ip;
+  const family = isIP(bare);
+  if (family === 4) return isPrivateIpv4(bare);
+  if (family === 6) return isPrivateIpv6(bare);
   return true;
 }
 
-async function assertPublicUrl(raw: string): Promise<URL> {
+export interface ValidatedUrl {
+  url: URL;
+  addresses: { address: string; family: number }[];
+}
+
+async function assertPublicUrl(raw: string): Promise<ValidatedUrl> {
   let url: URL;
   try {
     url = new URL(raw);
@@ -50,11 +81,12 @@ async function assertPublicUrl(raw: string): Promise<URL> {
   if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".internal")) {
     throw new Error(`blocked host: ${host}`);
   }
-  if (isIP(host)) {
-    if (isPrivateIp(host)) throw new Error(`blocked address: ${host}`);
-    return url;
+  const bareHost = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  if (isIP(bareHost)) {
+    if (isPrivateIp(bareHost)) throw new Error(`blocked address: ${host}`);
+    return { url, addresses: [{ address: bareHost, family: isIP(bareHost) }] };
   }
-  let addrs: { address: string }[];
+  let addrs: { address: string; family: number }[];
   try {
     addrs = await lookup(host, { all: true });
   } catch {
@@ -63,7 +95,21 @@ async function assertPublicUrl(raw: string): Promise<URL> {
   if (addrs.length === 0 || addrs.some((a) => isPrivateIp(a.address))) {
     throw new Error(`host resolves to a blocked address: ${host}`);
   }
-  return url;
+  return { url, addresses: addrs };
+}
+
+function pinnedDispatcher(addresses: { address: string; family: number }[]): Agent {
+  return new Agent({
+    connect: {
+      lookup: (_hostname, options, callback) => {
+        if (typeof options === "object" && options?.all) {
+          callback(null, addresses.map((a) => ({ address: a.address, family: a.family })));
+        } else {
+          callback(null, addresses[0].address, addresses[0].family);
+        }
+      },
+    },
+  });
 }
 
 async function readCapped(res: Response, maxBytes: number): Promise<string> {
@@ -86,20 +132,29 @@ async function readCapped(res: Response, maxBytes: number): Promise<string> {
 
 export async function fetchArticleText(url: string): Promise<string> {
   const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
-  let current = await assertPublicUrl(url);
+  let validated = await assertPublicUrl(url);
+  let current = validated.url;
   let res: Response | null = null;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    res = await fetch(current, {
-      signal,
-      redirect: "manual",
-      headers: { "user-agent": "Mozilla/5.0 (compatible; newsbot/1.0)" },
-    });
+    const dispatcher = pinnedDispatcher(validated.addresses);
+    try {
+      res = await fetch(current, {
+        signal,
+        redirect: "manual",
+        dispatcher,
+        headers: { "user-agent": "Mozilla/5.0 (compatible; newsbot/1.0)" },
+      } as RequestInit);
+    } finally {
+      await dispatcher.close().catch(() => {});
+    }
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get("location");
+      await res.body?.cancel().catch(() => {});
       if (!location) break;
       if (hop === MAX_REDIRECTS) throw new Error(`too many redirects for ${url}`);
-      current = await assertPublicUrl(new URL(location, current).toString());
+      validated = await assertPublicUrl(new URL(location, current).toString());
+      current = validated.url;
       continue;
     }
     break;

@@ -219,3 +219,22 @@ describe("saveNewsItems", () => {
     });
   });
 });
+
+import { isPrivateIp } from "../src/ai/text.js";
+
+describe("SSRF address checks", () => {
+  it("blocks private IPv4 and IPv6 ranges", () => {
+    for (const ip of ["127.0.0.1", "10.0.0.5", "172.16.0.1", "192.168.1.1", "169.254.169.254"]) {
+      expect(isPrivateIp(ip)).toBe(true);
+    }
+    for (const ip of ["::1", "::", "fe80::1", "fe90::1", "febf::1", "fc00::1", "fd12::1", "ff02::1", "::ffff:127.0.0.1", "::127.0.0.1"]) {
+      expect(isPrivateIp(ip)).toBe(true);
+    }
+  });
+
+  it("allows public addresses", () => {
+    for (const ip of ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111", "2a00:1450:4001::1"]) {
+      expect(isPrivateIp(ip)).toBe(false);
+    }
+  });
+});
