@@ -19,6 +19,8 @@
     "poster": "tsx src/cli/poster.ts",
     "fetch": "tsx src/cli/fetch.ts",
     "mcp": "tsx src/cli/mcp.ts",
+    "migrate": "tsx src/cli/migrate.ts",
+    "recover": "tsx src/cli/recover.ts",
     "compare:agents": "tsx src/cli/compareAgents.ts"
   },
   "keywords": [],

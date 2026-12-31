@@ -59,7 +59,7 @@ Key components:
 | Lambda latency (7-day CloudWatch, Go → TS) | scorer **2.56 s → 1.44 s avg**; poster max **48.6 s → 25.7 s** | `docs/testing-and-evidence.md` |
 | Admin agent evals | **6/6 cases**, **$0.0005–0.002 per question** | `docs/evals/stage2.md`, traces |
 | Custom loop vs LangGraph.js | equal quality/latency; custom **~18% cheaper** ($0.0054 vs $0.0064) | `docs/notes/4.9-langgraph-comparison.md` |
-| Unit tests | **84/84 pass** | `npm test` |
+| Unit tests | **117/117 pass** | `npm test` |
 
 ## Run locally
 
@@ -78,6 +78,8 @@ npm run eval:judge       # LLM-as-judge summary groundedness (20 articles)
 npm run compare:agents -- --limit 1     # custom loop vs LangGraph smoke
 npm run poster           # POSTER_DRY_RUN=1 npm run poster for a dry run
 npm run report           # cost/latency report from TRACE logs
+npm run migrate          # apply pgvector schema migration (RDS env or local DB)
+npm run recover -- <slug> confirm-posted [messageId] | requeue  # resolve uncertain deliveries
 npm run mcp              # read-only MCP server over stdio
 ```
 

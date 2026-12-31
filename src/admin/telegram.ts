@@ -37,18 +37,24 @@ const TELEGRAM_API = "https://api.telegram.org";
 const MAX_MESSAGE_LENGTH = 4096;
 const TELEGRAM_TIMEOUT_MS = 10_000;
 
-export async function sendMessage(token: string, chatId: number, text: string): Promise<void> {
+export async function sendMessage(
+  token: string,
+  chatId: number,
+  text: string,
+  timeoutMs: number = TELEGRAM_TIMEOUT_MS,
+): Promise<void> {
   const payload = JSON.stringify({
     chat_id: chatId,
     text,
     parse_mode: "HTML",
   });
+  const timeout = Math.max(1000, Math.min(timeoutMs, TELEGRAM_TIMEOUT_MS));
 
   const res = await fetch(`${TELEGRAM_API}/bot${token}/sendMessage`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: payload,
-    signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeout),
   });
 
   if (!res.ok) {
@@ -59,7 +65,7 @@ export async function sendMessage(token: string, chatId: number, text: string): 
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ chat_id: chatId, text: stripHtml(text).slice(0, MAX_MESSAGE_LENGTH) }),
-        signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
+        signal: AbortSignal.timeout(timeout),
       });
       if (plain.ok) return;
       throw new Error(`Telegram sendMessage failed (${plain.status}): ${await plain.text()}`);

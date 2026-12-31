@@ -10,18 +10,28 @@ export interface AdminConfig {
   model: string;
 }
 
-export function loadAdminConfig(): AdminConfig {
+export function loadSearchConfig(): Pick<
+  AdminConfig,
+  "newsTable" | "stateTable" | "channelId" | "deepseekApiUrl" | "model"
+> {
   return {
     newsTable: process.env.NEWS_TABLE ?? "NewsbotData",
     stateTable: process.env.STATE_TABLE ?? "NewsbotState",
+    channelId: process.env.TELEGRAM_CHANNEL_ID ?? "@acta_world_news",
+    deepseekApiUrl: process.env.DEEPSEEK_API_URL ?? "https://api.deepseek.com/anthropic",
+    model: process.env.DEEPSEEK_MODEL ?? "deepseek-flash",
+  };
+}
+
+export function loadAdminConfig(): AdminConfig {
+  return {
+    ...loadSearchConfig(),
     channelId: requireEnv("TELEGRAM_CHANNEL_ID"),
     webhookSecret: requireEnv("ADMIN_WEBHOOK_SECRET"),
     adminChatIds: requireEnv("ADMIN_CHAT_IDS")
       .split(",")
       .map((id) => Number(id.trim()))
       .filter((id) => Number.isFinite(id)),
-    deepseekApiUrl: process.env.DEEPSEEK_API_URL ?? "https://api.deepseek.com/anthropic",
-    model: process.env.DEEPSEEK_MODEL ?? "deepseek-flash",
   };
 }
 

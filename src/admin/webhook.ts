@@ -19,8 +19,10 @@ const OK = { statusCode: 200 };
 const UNAUTHORIZED = { statusCode: 401 };
 const UPDATE_TTL_SECONDS = 60 * 60 * 24;
 const STALE_UPDATE_CLAIM_MS = 2 * 60 * 1000;
+export const ADMIN_INVOCATION_BUDGET_MS = 26_000;
 
 export const handler = async (event: WebhookEvent): Promise<{ statusCode: number }> => {
+  const deadline = Date.now() + ADMIN_INVOCATION_BUDGET_MS;
   const cfg = loadAdminConfig();
 
   const headers = Object.fromEntries(
@@ -41,43 +43,17 @@ export const handler = async (event: WebhookEvent): Promise<{ statusCode: number
   }
 
   if (typeof update.update_id === "number" && !(await claimUpdate(cfg.stateTable, update.update_id))) {
-    console.log(`Duplicate update ${update.update_id}, ignoring`);
+    console.log(`Duplicate or completed update ${update.update_id}, ignoring`);
     return OK;
   }
 
   try {
-    if (update.callback_query) {
-      await handleCallbackQuery(update, cfg.adminChatIds, cfg.newsTable, cfg);
-      return OK;
+    await processUpdate(update, cfg, deadline);
+    if (typeof update.update_id === "number") {
+      await completeUpdate(cfg.stateTable, update.update_id).catch((err) =>
+        console.warn(`Failed to mark update ${update.update_id} completed:`, err),
+      );
     }
-
-    const message = update.message;
-    const text = message?.text?.trim();
-    const chatId = message?.chat?.id;
-    if (!message || !text || typeof chatId !== "number") return OK;
-
-    if (!cfg.adminChatIds.includes(chatId)) {
-      console.warn(`Ignored message from non-admin chat ${chatId}`);
-      return OK;
-    }
-
-    const token = await getAdminBotToken();
-
-    const memoryCmd = parseMemoryCommand(text);
-    if (memoryCmd) {
-      const reply = await handleMemoryCommand(cfg.stateTable, chatId, memoryCmd);
-      await sendMessage(token, chatId, reply);
-      return OK;
-    }
-
-    try {
-      const reply = await runAgent({ chatId, text });
-      await sendMessage(token, chatId, reply);
-    } catch (err) {
-      console.error("Admin agent failed:", err);
-      await sendMessage(token, chatId, "Something went wrong handling that request.").catch(() => {});
-    }
-
     return OK;
   } catch (err) {
     if (typeof update.update_id === "number") {
@@ -86,6 +62,64 @@ export const handler = async (event: WebhookEvent): Promise<{ statusCode: number
     throw err;
   }
 };
+
+async function processUpdate(
+  update: TelegramUpdate,
+  cfg: ReturnType<typeof loadAdminConfig>,
+  deadline: number,
+): Promise<void> {
+  if (update.callback_query) {
+    await handleCallbackQuery(update, cfg.adminChatIds, cfg.newsTable, cfg);
+    return;
+  }
+
+  const message = update.message;
+  const text = message?.text?.trim();
+  const chatId = message?.chat?.id;
+  if (!message || !text || typeof chatId !== "number") return;
+
+  if (!isAuthorizedActor(cfg.adminChatIds, chatId, message.chat.type, message.from?.id)) {
+    console.warn(`Ignored message from unauthorized chat/sender ${chatId}/${message.from?.id}`);
+    return;
+  }
+
+  const token = await getAdminBotToken();
+
+  const memoryCmd = parseMemoryCommand(text);
+  if (memoryCmd) {
+    const reply = await handleMemoryCommand(cfg.stateTable, chatId, memoryCmd);
+    await sendMessage(token, chatId, reply, deadline - Date.now());
+    return;
+  }
+
+  try {
+    const reply = await runAgent({ chatId, text, deadline });
+    await sendMessage(token, chatId, reply, deadline - Date.now());
+  } catch (err) {
+    console.error("Admin agent failed:", err);
+    await sendMessage(token, chatId, "Something went wrong handling that request.", deadline - Date.now()).catch(
+      () => {},
+    );
+  }
+}
+
+/**
+ * Allowlisted chats are trusted only for authorized senders. Private chats
+ * work with the chat/user id; group/channel actions additionally require the
+ * sender (message.from.id / callback_query.from.id) to be allowlisted.
+ */
+export function isAuthorizedActor(
+  adminIds: number[],
+  chatId: number | undefined,
+  chatType: string | undefined,
+  fromId: number | undefined,
+): boolean {
+  if (typeof chatId !== "number" || !adminIds.includes(chatId)) return false;
+  if (chatType === "private" || chatType === undefined) {
+    return fromId === undefined || adminIds.includes(fromId);
+  }
+  return typeof fromId === "number" && adminIds.includes(fromId);
+}
 
 async function handleMemoryCommand(
   stateTable: string,
@@ -110,6 +144,22 @@ async function handleMemoryCommand(
   } catch (err) {
     return `Memory error: ${err instanceof Error ? err.message : String(err)}`;
   }
+}
+
+async function completeUpdate(stateTable: string, updateId: number): Promise<void> {
+  const now = new Date();
+  await ddb.send(
+    new UpdateCommand({
+      TableName: stateTable,
+      Key: { id: `tg_update:${updateId}` },
+      UpdateExpression: "SET completedAt = :now, expirationTime = :exp",
+      ConditionExpression: "attribute_exists(id)",
+      ExpressionAttributeValues: {
+        ":now": now.toISOString(),
+        ":exp": Math.floor(now.getTime() / 1000) + UPDATE_TTL_SECONDS,
+      },
+    }),
+  );
 }
 
 async function releaseUpdate(stateTable: string, updateId: number): Promise<void> {
@@ -145,10 +195,11 @@ async function claimUpdate(stateTable: string, updateId: number): Promise<boolea
     }
   }
 
-  // A duplicate arrived. If the previous claim is old, the earlier attempt was
-  // likely hard-killed after claiming; allow Telegram's retry to process it.
+  // A duplicate arrived. Completed updates stay completed; only expired
+  // in-progress claims may be reclaimed after a crash.
   const existing = await ddb.send(new GetCommand({ TableName: stateTable, Key: { id: `tg_update:${updateId}` } }));
-  const item = existing.Item as { claimedAt?: string; createdAt?: string } | undefined;
+  const item = existing.Item as { claimedAt?: string; createdAt?: string; completedAt?: string } | undefined;
+  if (item?.completedAt) return false;
   const claimedAt = item?.claimedAt ?? item?.createdAt;
   if (!isStaleClaim(claimedAt, now.getTime())) return false;
   try {
@@ -158,7 +209,7 @@ async function claimUpdate(stateTable: string, updateId: number): Promise<boolea
         Key: { id: `tg_update:${updateId}` },
         UpdateExpression: "SET claimedAt = :now, expirationTime = :exp",
         ConditionExpression:
-          "(attribute_exists(claimedAt) AND claimedAt = :old) OR (attribute_not_exists(claimedAt) AND createdAt = :old)",
+          "attribute_not_exists(completedAt) AND ((attribute_exists(claimedAt) AND claimedAt = :old) OR (attribute_not_exists(claimedAt) AND createdAt = :old))",
         ExpressionAttributeValues: {
           ":now": now.toISOString(),
           ":old": claimedAt,
@@ -183,8 +234,9 @@ async function handleCallbackQuery(
   const query = update.callback_query;
   if (!query) return;
   const chatId = query.message?.chat?.id;
-  if (typeof chatId !== "number" || !adminChatIds.includes(chatId)) {
-    console.warn(`Ignored callback from non-admin chat ${chatId}`);
+  const chatType = query.message?.chat?.type;
+  if (!isAuthorizedActor(adminChatIds, chatId, chatType, query.from?.id)) {
+    console.warn(`Ignored callback from unauthorized chat/sender ${chatId}/${query.from?.id}`);
     return;
   }
 
@@ -195,7 +247,7 @@ async function handleCallbackQuery(
   const slug = sep > 0 ? data.slice(sep + 1) : "";
 
   if ((action !== "confirm" && action !== "reject") || !/^[0-9a-f]{12}$/.test(slug)) {
-    await answerCallbackQuery(token, query.id, "Unknown action");
+    await answerCallbackQuery(token, query.id, "Unknown action").catch(() => {});
     return;
   }
 
@@ -203,18 +255,26 @@ async function handleCallbackQuery(
     await setArticleDecision(newsTable, slug, action === "confirm" ? "approved" : "rejected");
   } catch (err) {
     console.error(`Callback ${action}:${slug} status update failed:`, err);
-    await answerCallbackQuery(token, query.id, "Failed to update article");
+    const message =
+      err instanceof Error && err.name === "ConditionalCheckFailedException"
+        ? "Already handled or no longer pending"
+        : "Failed to update article";
+    await answerCallbackQuery(token, query.id, message).catch(() => {});
     return;
   }
 
+  // Keyboard cleanup is best-effort: the decision is already persisted, and a
+  // stranded approved draft is recoverable via publishQueuedAt.
   if (query.message) {
-    await removeKeyboard(token, query.message.chat.id, query.message.message_id);
+    await removeKeyboard(token, query.message.chat.id, query.message.message_id).catch((err) =>
+      console.warn(`Keyboard cleanup failed for ${slug}:`, err),
+    );
   }
 
   if (action === "reject") {
-    await answerCallbackQuery(token, query.id, `❌ Rejected ${slug}`);
+    await answerCallbackQuery(token, query.id, `❌ Rejected ${slug}`).catch(() => {});
   } else {
-    await answerCallbackQuery(token, query.id, `✅ Confirmed ${slug}`);
+    await answerCallbackQuery(token, query.id, `✅ Confirmed ${slug}`).catch(() => {});
     try {
       const posterCfg = loadPosterConfig();
       await postConfirmedArticle(posterCfg, slug);

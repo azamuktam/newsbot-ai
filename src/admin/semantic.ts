@@ -5,7 +5,7 @@ import { createDeepSeekClient } from "../ai/client.js";
 import { createEmbeddingClient } from "../ai/embeddings.js";
 import { createPool } from "../rag/pgvector.js";
 import { searchForAdmin, type HybridHit } from "../rag/hybrid.js";
-import { loadAdminConfig } from "./config.js";
+import { loadSearchConfig } from "./config.js";
 
 interface SemanticDeps {
   pool: DbAdapter;
@@ -19,7 +19,7 @@ let depsPromise: Promise<SemanticDeps> | null = null;
 async function getDeps(): Promise<SemanticDeps> {
   if (!depsPromise) {
     depsPromise = (async () => {
-      const cfg = loadAdminConfig();
+      const cfg = loadSearchConfig();
       const [embedClient, llmClient] = await Promise.all([
         createEmbeddingClient(),
         createDeepSeekClient(cfg.deepseekApiUrl),
@@ -39,6 +39,7 @@ export interface SemanticSearchArgs {
   days?: number;
   status?: string;
   limit?: number;
+  deadline?: number;
 }
 
 export interface SemanticSearchHit {
@@ -81,6 +82,7 @@ export async function semanticSearchAdmin(args: SemanticSearchArgs): Promise<Sem
     rerank: true,
     llmClient: deps.llmClient,
     model: deps.model,
+    deadline: args.deadline,
   });
 
   return {

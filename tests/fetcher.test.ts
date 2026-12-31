@@ -6,11 +6,13 @@ vi.mock("../src/db/client.js", () => ({
 }));
 
 import {
+  canonicalSlugForLink,
   cleanDescription,
   decodeEntities,
   extractRawSlug,
   fetchFeed,
   FEEDS,
+  legacySlugForLink,
   saveNewsItems,
   shortSlug,
   slugForLink,
@@ -31,16 +33,29 @@ describe("fetcher slug helpers", () => {
     expect(extractRawSlug("https://news.sky.com/story/some-title-13627177")).toBe("some-title-13627177");
   });
 
-  it("strips query and fragment before slugging", () => {
+  it("strips query and fragment beforeslugging and uses the canonical full URL", () => {
     expect(extractRawSlug("https://example.com/story/abc123?utm=1")).toBe("abc123");
     expect(extractRawSlug("https://example.com/story/abc123#comments")).toBe("abc123");
-    expect(slugForLink("https://example.com/story/abc123#top")).toBe(shortSlug("abc123"));
+    expect(slugForLink("https://example.com/story/abc123#top")).toBe(
+      shortSlug("https://example.com/story/abc123"),
+    );
     expect(slugForLink("https://example.com/story/abc123/?utm=1")).toBe(
       shortSlug("https://example.com/story/abc123"),
     );
+    expect(canonicalSlugForLink("https://example.com/story/abc123")).toBe(
+      slugForLink("https://example.com/story/abc123"),
+    );
   });
 
-  it("treats trailing-slash paths as empty so section URLs do not collide", () => {
+  it("different publishers with the same final URL segment get distinct slugs", () => {
+    const a = slugForLink("https://bbc.co.uk/news/articles/abc123");
+    const b = slugForLink("https://guardian.com/world/2026/abc123");
+    expect(a).not.toBe(b);
+    // Legacy identity compatibility helper still hashes only the segment.
+    expect(legacySlugForLink("https://bbc.co.uk/news/articles/abc123")).toBe(shortSlug("abc123"));
+  });
+
+  it("treats trailing-slash paths consistently for canonical slugs", () => {
     expect(extractRawSlug("https://site.com/news/")).toBe("");
     const a = slugForLink("https://site.com/news/");
     const b = slugForLink("https://other.com/news/");
@@ -125,7 +140,8 @@ describe("fetchFeed parsing fixtures", () => {
     expect(items).toHaveLength(1);
     expect(items[0]).toMatchObject({
       title: "Big & news",
-      slug: shortSlug("abc123"),
+      slug: canonicalSlugForLink("https://www.bbc.co.uk/news/articles/abc123?at_medium=RSS"),
+      legacySlug: shortSlug("abc123"),
       description: "Hello & welcome",
       source: "BBC",
       category: "world",
@@ -149,7 +165,8 @@ describe("fetchFeed parsing fixtures", () => {
     expect(items).toHaveLength(1);
     expect(items[0]).toMatchObject({
       title: "Guardian story",
-      slug: shortSlug("guardian-story"),
+      slug: canonicalSlugForLink("https://www.theguardian.com/world/2026/dec/23/guardian-story"),
+      legacySlug: shortSlug("guardian-story"),
       description: "First & best\n\nSecond para",
       thumbnail: "https://i.guim.co.uk/large.jpg",
     });
@@ -170,7 +187,8 @@ describe("fetchFeed parsing fixtures", () => {
     expect(items).toHaveLength(1);
     expect(items[0]).toMatchObject({
       title: "Sky story",
-      slug: shortSlug("some-title-13627177"),
+      slug: canonicalSlugForLink("https://news.sky.com/story/some-title-13627177"),
+      legacySlug: shortSlug("some-title-13627177"),
       description: "Sky \u2019s text",
       thumbnail: "https://e3.365dm.com/26/12/1440/sky.jpg",
     });
@@ -187,6 +205,7 @@ describe("saveNewsItems", () => {
     title: "Title",
     link: `https://example.com/${slug}`,
     slug,
+    legacySlug: slug,
     description: "Desc",
     publishedAt: new Date("2026-12-24T10:00:00Z"),
     source: "BBC",
@@ -217,6 +236,29 @@ describe("saveNewsItems", () => {
       status: "draft",
       publishedAt: "2026-12-24T10:00:00Z",
     });
+  });
+
+  it("skips an item when its legacy segment-hashed slug already exists", async () => {
+    sendMock.mockReset();
+    sendMock
+      .mockResolvedValueOnce({ Item: { slug: "oldoldoldold" } }) // legacy GetItem hit
+      .mockResolvedValueOnce({}); // canonical Put
+    const item = {
+      ...baseItem("newnewnewnew"),
+      link: "https://example.com/story/newnewnewnew",
+      legacySlug: "oldoldoldold",
+    };
+    const result = await saveNewsItems("NewsbotData", [
+      item,
+      {
+        ...baseItem("nextnextnext"),
+        link: "https://example.com/story/nextnextnext",
+        legacySlug: "nextnextnext",
+      },
+    ]);
+    expect(result.saved).toBe(1);
+    expect(result.skipped).toBe(1);
+    expect(sendMock.mock.calls[0][0].input.Key).toEqual({ slug: "oldoldoldold" });
   });
 });
 

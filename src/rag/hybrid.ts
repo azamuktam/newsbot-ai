@@ -4,6 +4,7 @@ import { embedTexts } from "../ai/embeddings.js";
 import type Anthropic from "@anthropic-ai/sdk";
 import { semanticSearch, type SearchHit } from "./pgvector.js";
 import { rerankWithModel } from "./rerank.js";
+import { remainingMs, withDeadline } from "../utils/deadline.js";
 
 export interface HybridHit extends SearchHit {
   rrf: number;
@@ -20,6 +21,7 @@ export interface HybridOptions {
   since?: string;
   days?: number;
   rrfK?: number;
+  deadline?: number;
 }
 
 export interface KeywordHit extends SearchHit {
@@ -29,7 +31,7 @@ export interface KeywordHit extends SearchHit {
 export async function keywordSearch(
   pool: DbAdapter,
   query: string,
-  options: { limit?: number; category?: string; status?: string; since?: string } = {},
+  options: { limit?: number; category?: string; status?: string; since?: string; deadline?: number } = {},
 ): Promise<KeywordHit[]> {
   const limit = options.limit ?? 20;
   const params: unknown[] = [query];
@@ -62,6 +64,7 @@ export async function keywordSearch(
      ORDER BY score DESC, published_at DESC
      LIMIT $${params.length}`,
     params,
+    { deadline: options.deadline },
   );
 
   return rows.map((row) => ({
@@ -104,7 +107,9 @@ export async function hybridSearch(
   const rrfK = options.rrfK ?? 60;
   const since = resolveSince(options);
 
-  const [queryVector] = await embedTexts(embedClient, [query]);
+  const [queryVector] = options.deadline
+    ? await withDeadline(remainingMs(options.deadline), (signal) => embedTexts(embedClient, [query], { signal }))
+    : await embedTexts(embedClient, [query]);
 
   const [dense, keyword] = await Promise.all([
     semanticSearch(pool, queryVector, {
@@ -112,12 +117,14 @@ export async function hybridSearch(
       category: options.category,
       status: options.status,
       since,
+      deadline: options.deadline,
     }),
     keywordSearch(pool, query, {
       limit: candidateLimit,
       category: options.category,
       status: options.status,
       since,
+      deadline: options.deadline,
     }),
   ]);
 
@@ -204,6 +211,7 @@ export async function searchForAdmin(
         snippet: hit.link,
       })),
       topN: limit,
+      deadline: options.deadline,
     });
     const bySlug = new Map(shortlist.map((hit) => [hit.slug, hit]));
     ordered = slugs.map((slug) => bySlug.get(slug)).filter((hit): hit is HybridHit => Boolean(hit));

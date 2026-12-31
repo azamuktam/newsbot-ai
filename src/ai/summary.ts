@@ -6,6 +6,7 @@ import { withRetry } from "../utils/retry.js";
 const TOTAL_BUDGET_MS = 26_000; // Lambda 30s; keep 4s for SSM, DynamoDB and Telegram
 const DESCRIPTION_CAP = 4000;
 import { Summary } from "./schemas.js";
+import { normalizeHeadline, normalizeNewlines } from "../utils/text.js";
 
 const submitSummaryTool: Anthropic.Tool = {
   name: "submit_summary",
@@ -74,7 +75,14 @@ export async function summarizeArticle(opts: SummarizeOptions): Promise<Summary>
     if (!call) throw new Error(`no tool_use in response (stop_reason=${response.stop_reason})`);
 
     const parsed = Summary.safeParse(call.input);
-    if (parsed.success) return parsed.data;
+    if (parsed.success) {
+      return {
+        headline: normalizeHeadline(parsed.data.headline),
+        summary: normalizeNewlines(parsed.data.summary).trim(),
+        headlineRu: normalizeHeadline(parsed.data.headlineRu),
+        summaryRu: normalizeNewlines(parsed.data.summaryRu).trim(),
+      };
+    }
 
     lastError = parsed.error.issues
       .map((issue) => `${issue.path.join(".") || "input"}: ${issue.message}`)

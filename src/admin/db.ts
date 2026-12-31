@@ -1,7 +1,9 @@
-import { GetCommand, QueryCommand, ScanCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { GetCommand, QueryCommand, ScanCommand } from "@aws-sdk/lib-dynamodb";
 import { ddb } from "../db/client.js";
-import { getChannel } from "../db/state.js";
+import { findChannelState } from "../db/state.js";
 import type { Article, ArticleStatus, ChannelState } from "../types.js";
+
+export { setArticleDecision } from "../db/workflow.js";
 
 export interface ListArticlesOptions {
   status?: ArticleStatus;
@@ -9,7 +11,7 @@ export interface ListArticlesOptions {
   limit?: number;
 }
 
-const INDEX_NAME = "PostedPublishedAtIndex";
+const INDEX_NAME = process.env.POSTED_PUBLISHED_AT_INDEX ?? "PostedPublishedAtIndex";
 const LIST_PAGE_SIZE = 100;
 
 async function queryPostedPartition(
@@ -147,28 +149,5 @@ export async function getArticle(tableName: string, slug: string): Promise<Artic
 }
 
 export async function getChannelState(stateTable: string, channelId: string): Promise<ChannelState | null> {
-  const out = await ddb.send(new GetCommand({ TableName: stateTable, Key: { id: channelId } }));
-  return (out.Item as ChannelState | undefined) ?? null;
-}
-
-export async function setArticleDecision(
-  tableName: string,
-  slug: string,
-  decision: "approved" | "rejected",
-): Promise<void> {
-  const now = new Date().toISOString().slice(0, 19) + "Z";
-  await ddb.send(
-    new UpdateCommand({
-      TableName: tableName,
-      Key: { slug },
-      UpdateExpression: "SET #st = :s, approval = :a, updatedAt = :u",
-      ConditionExpression: "attribute_exists(slug)",
-      ExpressionAttributeNames: { "#st": "status" },
-      ExpressionAttributeValues: {
-        ":s": decision === "approved" ? "confirmed" : "rejected",
-        ":a": decision,
-        ":u": now,
-      },
-    }),
-  );
+  return findChannelState(stateTable, channelId);
 }

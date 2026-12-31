@@ -1,5 +1,6 @@
 import { Pool } from "pg";
 import { RDSDataClient, ExecuteStatementCommand, type SqlParameter, type Field } from "@aws-sdk/client-rds-data";
+import { DeadlineError } from "../utils/deadline.js";
 
 export const LOCAL_DATABASE_URL =
   process.env.DATABASE_URL ?? "postgres://postgres:newsbot@localhost:5433/newsbot";
@@ -8,8 +9,12 @@ export interface QueryResult {
   rows: Record<string, any>[];
 }
 
+export interface QueryOptions {
+  deadline?: number;
+}
+
 export interface DbAdapter {
-  query(text: string, params?: unknown[]): Promise<QueryResult>;
+  query(text: string, params?: unknown[], options?: QueryOptions): Promise<QueryResult>;
   end(): Promise<void>;
 }
 
@@ -54,7 +59,7 @@ function rewritePlaceholders(sqlText: string, params: unknown[]): { sql: string;
   return { sql, parameters };
 }
 
-async function dataApiQuery(sqlText: string, params: unknown[]): Promise<QueryResult> {
+async function dataApiQuery(sqlText: string, params: unknown[], options: QueryOptions = {}): Promise<QueryResult> {
   if (!dataClient) dataClient = new RDSDataClient({});
 
   const { sql, parameters } = rewritePlaceholders(sqlText, params);
@@ -69,23 +74,32 @@ async function dataApiQuery(sqlText: string, params: unknown[]): Promise<QueryRe
 
   // Aurora Serverless v2 scales to zero when idle. Data API returns
   // DatabaseResumingException while it wakes up (~10-30s), so wait and retry
-  // instead of failing the tool call.
+  // within the caller's deadline instead of failing the tool call.
   const maxResumeWaitMs = 25_000;
   let waitedMs = 0;
   let out;
   for (;;) {
+    const remaining = options.deadline ? options.deadline - Date.now() : Infinity;
+    if (remaining <= 0) throw new DeadlineError(0);
     try {
-      out = await dataClient.send(command);
+      const sendOptions = Number.isFinite(remaining)
+        ? { abortSignal: AbortSignal.timeout(Math.max(1, remaining)) }
+        : undefined;
+      out = await dataClient.send(command, sendOptions);
       break;
     } catch (err) {
+      if (options.deadline && Date.now() >= options.deadline) throw new DeadlineError(0);
       const name = err instanceof Error ? err.name : "";
       const message = err instanceof Error ? err.message : String(err);
       const resuming =
         name === "DatabaseResumingException" || /resuming after being auto-paused/i.test(message);
       if (!resuming || waitedMs >= maxResumeWaitMs) throw err;
-      console.log(`Aurora resuming; waiting 2s (${waitedMs}ms waited so far)`);
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-      waitedMs += 2000;
+      const budget = options.deadline ? options.deadline - Date.now() : Infinity;
+      const wait = Math.min(2000, budget);
+      if (wait <= 0) throw new DeadlineError(0);
+      console.error(`Aurora resuming; waiting ${wait}ms (${waitedMs}ms waited so far)`);
+      await new Promise((resolve) => setTimeout(resolve, wait));
+      waitedMs += wait;
     }
   }
 
@@ -107,7 +121,7 @@ async function dataApiQuery(sqlText: string, params: unknown[]): Promise<QueryRe
 
 let localPoolRefs = 0;
 
-async function localQuery(sqlText: string, params: unknown[]): Promise<QueryResult> {
+async function localQuery(sqlText: string, params: unknown[], options: QueryOptions = {}): Promise<QueryResult> {
   if (!localPool) {
     localPool = new Pool({
       connectionString: LOCAL_DATABASE_URL,
@@ -116,18 +130,32 @@ async function localQuery(sqlText: string, params: unknown[]): Promise<QueryResu
       idleTimeoutMillis: 30_000,
     });
   }
-  return (await localPool.query(sqlText, params)) as unknown as QueryResult;
+  const remaining = options.deadline ? options.deadline - Date.now() : undefined;
+  if (remaining !== undefined && remaining <= 0) throw new DeadlineError(0);
+  const result =
+    remaining !== undefined
+      ? await localPool.query({
+          text: sqlText,
+          values: params,
+          query_timeout: Math.max(1, remaining),
+        } as never)
+      : await localPool.query(sqlText, params);
+  return result as unknown as QueryResult;
 }
 
-export async function query(text: string, params: unknown[] = []): Promise<QueryResult> {
-  return useDataApi() ? dataApiQuery(text, params) : localQuery(text, params);
+export async function query(
+  text: string,
+  params: unknown[] = [],
+  options: QueryOptions = {},
+): Promise<QueryResult> {
+  return useDataApi() ? dataApiQuery(text, params, options) : localQuery(text, params, options);
 }
 
 export function createPool(): DbAdapter {
   localPoolRefs++;
   let ended = false;
   return {
-    query: (text: string, params: unknown[] = []) => query(text, params),
+    query: (text: string, params: unknown[] = [], options: QueryOptions = {}) => query(text, params, options),
     end: async () => {
       if (ended) return;
       ended = true;

@@ -5,7 +5,8 @@ vi.mock("../src/db/client.js", () => ({
   ddb: { send: (...args: unknown[]) => sendMock(...args) },
 }));
 import { reconcileStaleClaims } from "../src/reconcile.js";
-import { isStaleClaim } from "../src/admin/webhook.js";
+import { isAuthorizedActor, isStaleClaim } from "../src/admin/webhook.js";
+import { serializeToolResult } from "../src/admin/result.js";
 
 describe("4.4 failure recovery helpers", () => {
   beforeEach(() => {
@@ -20,7 +21,7 @@ describe("4.4 failure recovery helpers", () => {
     expect(isStaleClaim(undefined, now)).toBe(false);
   });
 
-  it("resets stale posting claims to failed and stale scoring to draft", async () => {
+  it("marks stale posting claims uncertain and stale scoring to draft", async () => {
     const now = new Date("2026-01-01T12:00:00Z");
     sendMock
       // posting query: one stale, one fresh
@@ -40,10 +41,33 @@ describe("4.4 failure recovery helpers", () => {
     const result = await reconcileStaleClaims("NewsbotData", now);
     expect(result).toEqual({ stalePosting: ["stale1"], staleScoring: ["stale2"] });
     const postingUpdate = sendMock.mock.calls[1][0].input;
-    expect(postingUpdate.UpdateExpression).toContain("posted = :failed");
+    expect(postingUpdate.UpdateExpression).toContain("posted = :uncertain");
+    expect(postingUpdate.ExpressionAttributeValues[":uncertain"]).toBe("uncertain");
     expect(postingUpdate.ConditionExpression).toContain("posted = :posting");
     const scoringUpdate = sendMock.mock.calls[3][0].input;
     expect(scoringUpdate.ExpressionAttributeValues[":draft"]).toBe("draft");
+  });
+
+  it("authorizes private chats and requires sender authorization in group chats", () => {
+    expect(isAuthorizedActor([100], 100, "private", 100)).toBe(true);
+    expect(isAuthorizedActor([100], 100, "private", 999)).toBe(false);
+    expect(isAuthorizedActor([-500, 100], -500, "supergroup", 100)).toBe(true);
+    expect(isAuthorizedActor([-500, 100], -500, "supergroup", 999)).toBe(false);
+    expect(isAuthorizedActor([-500], -500, "group", undefined)).toBe(false);
+  });
+
+  it("serializes oversized tool results as valid JSON with structured trimming", () => {
+    const result = {
+      count: 50,
+      articles: Array.from({ length: 50 }, (_, i) => ({
+        slug: `${String(i).padStart(12, "0")}`,
+        title: "x".repeat(200),
+      })),
+    };
+    const json = serializeToolResult(result, 1000);
+    expect(json.length).toBeLessThanOrEqual(1000);
+    const parsed = JSON.parse(json);
+    expect(Array.isArray(parsed.articles) || parsed.truncated === true).toBe(true);
   });
 
   it("ignores conditional failures from concurrent workers", async () => {

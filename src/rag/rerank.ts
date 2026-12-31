@@ -1,6 +1,6 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import { z } from "zod";
-import { withDeadline } from "../utils/deadline.js";
+import { remainingMs, withDeadline } from "../utils/deadline.js";
 import { withRetry } from "../utils/retry.js";
 
 const RERANK_TIMEOUT_MS = 12_000;
@@ -38,6 +38,7 @@ export interface RerankOptions {
   candidates: RerankCandidate[];
   topN?: number;
   maxSlugs?: number;
+  deadline?: number;
 }
 
 const SYSTEM_PROMPT = `You rerank search results for a news archive.
@@ -73,7 +74,7 @@ export async function rerankWithModel(options: RerankOptions): Promise<string[]>
   try {
     const response = await withRetry(
       () =>
-        withDeadline(RERANK_TIMEOUT_MS, (signal) =>
+        withDeadline(options.deadline ? remainingMs(options.deadline) : RERANK_TIMEOUT_MS, (signal) =>
           client.messages.create(
             {
               model,

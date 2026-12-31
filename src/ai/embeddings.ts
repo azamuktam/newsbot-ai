@@ -11,16 +11,26 @@ export async function createEmbeddingClient(): Promise<OpenAI> {
   return new OpenAI({ apiKey, maxRetries: 0, timeout: EMBEDDING_TIMEOUT_MS });
 }
 
-export async function embedTexts(client: OpenAI, texts: string[]): Promise<number[][]> {
+export async function embedTexts(
+  client: OpenAI,
+  texts: string[],
+  options: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<number[][]> {
   const vectors: number[][] = [];
 
   for (let start = 0; start < texts.length; start += BATCH_SIZE) {
     const batch = texts.slice(start, start + BATCH_SIZE);
-    const response = await client.embeddings.create({
-      model: EMBEDDING_MODEL,
-      input: batch,
-      dimensions: EMBEDDING_DIMENSIONS,
-    });
+    const requestOptions: { signal?: AbortSignal; timeout?: number } = {};
+    if (options.signal) requestOptions.signal = options.signal;
+    if (options.timeoutMs !== undefined) requestOptions.timeout = options.timeoutMs;
+    const response = await client.embeddings.create(
+      {
+        model: EMBEDDING_MODEL,
+        input: batch,
+        dimensions: EMBEDDING_DIMENSIONS,
+      },
+      Object.keys(requestOptions).length > 0 ? requestOptions : undefined,
+    );
 
     const ordered = [...response.data].sort((a, b) => a.index - b.index);
     vectors.push(...ordered.map((item) => item.embedding));

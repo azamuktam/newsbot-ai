@@ -8,7 +8,7 @@ export type ArticleStatus =
   | "sent_for_confirmation"
   | "sent_confirm_failed";
 
-export type PostingStatus = "draft" | "posting" | "posted" | "failed";
+export type PostingStatus = "draft" | "posting" | "posted" | "failed" | "uncertain";
 
 export type ApprovalStatus = "none" | "pending" | "approved" | "rejected";
 
@@ -42,12 +42,19 @@ export interface Article {
   scoreModel?: string;
   scorePromptHash?: string;
   scoredAt?: string;
+  postedAt?: string;
+  publishQueuedAt?: string;
+  searchIndexedAt?: string;
+  searchIndexError?: string;
 }
 
 export interface ChannelState {
   id: string;
   lastPostedAt?: string;
   lastCooldownBypassAt?: string;
+  slotOwner?: string;
+  slotUntil?: string;
+  slotBypassed?: boolean;
   prompt?: string;
   score_prompt?: string;
   name?: string;

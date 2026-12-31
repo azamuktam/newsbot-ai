@@ -9,7 +9,13 @@ export interface ToolContext {
   newsTable: string
   stateTable: string
   channelId: string
+  deadline?: number
 }
+
+export const LIST_LIMIT_MAX = 10
+export const SEARCH_LIMIT_MAX = 5
+export const SEMANTIC_LIMIT_MAX = 5
+export const USAGE_HOURS_MAX = 72
 
 export const toolNames = [
   "list_articles",
@@ -35,13 +41,13 @@ export const statusSchema = z.enum([
 export const listArticlesInput = z.object({
   status: statusSchema.optional(),
   posted: z.enum(["draft", "posted", "failed", "all"]).optional(),
-  limit: z.number().int().min(1).max(50).optional(),
+  limit: z.number().int().min(1).max(LIST_LIMIT_MAX).optional(),
 })
 
 export const searchArticlesInput = z.object({
   query: z.string().min(1),
   status: statusSchema.optional(),
-  limit: z.number().int().min(1).max(20).optional(),
+  limit: z.number().int().min(1).max(SEARCH_LIMIT_MAX).optional(),
 })
 
 export const semanticSearchInput = z.object({
@@ -49,7 +55,7 @@ export const semanticSearchInput = z.object({
   category: z.string().min(1).optional(),
   days: z.number().int().min(1).max(3650).optional(),
   status: statusSchema.optional(),
-  limit: z.number().int().min(1).max(10).optional(),
+  limit: z.number().int().min(1).max(SEMANTIC_LIMIT_MAX).optional(),
 })
 
 export const getArticleInput = z.object({
@@ -61,11 +67,11 @@ export const getChannelStateInput = z.object({
 })
 
 export const usageReportInput = z.object({
-  hours: z.number().int().min(1).max(72).optional(),
+  hours: z.number().int().min(1).max(USAGE_HOURS_MAX).optional(),
 })
 
-const LIST_CAP = 10
-const SEARCH_CAP = 5
+const LIST_CAP = LIST_LIMIT_MAX
+const SEARCH_CAP = SEARCH_LIMIT_MAX
 const DESCRIPTION_CAP = 2000
 
 export const adminTools: Anthropic.Tool[] = [
@@ -86,7 +92,7 @@ export const adminTools: Anthropic.Tool[] = [
           enum: ["draft", "posted", "failed", "all"],
           description: "Posting state filter: draft (default), posted, failed, or all (merges draft/posted/failed, newest first)",
         },
-        limit: { type: "integer", minimum: 1, maximum: 50, description: "Max rows, default 20" },
+        limit: { type: "integer", minimum: 1, maximum: LIST_LIMIT_MAX, description: `Max rows, default ${LIST_LIMIT_MAX}` },
       },
     },
   },
@@ -105,7 +111,7 @@ export const adminTools: Anthropic.Tool[] = [
           enum: ["draft", "scored", "confirmed", "rejected", "sent_for_confirmation", "sent_confirm_failed"],
           description: "Filter by article status",
         },
-        limit: { type: "integer", minimum: 1, maximum: 10, description: "Max results, default 5" },
+        limit: { type: "integer", minimum: 1, maximum: SEMANTIC_LIMIT_MAX, description: `Max results, default ${SEMANTIC_LIMIT_MAX}` },
       },
       required: ["query"],
     },
@@ -123,7 +129,7 @@ export const adminTools: Anthropic.Tool[] = [
           enum: ["draft", "scored", "confirmed", "rejected", "sent_for_confirmation", "sent_confirm_failed"],
           description: "Only return articles with this status",
         },
-        limit: { type: "integer", minimum: 1, maximum: 20, description: "Max rows, default 10" },
+        limit: { type: "integer", minimum: 1, maximum: SEARCH_LIMIT_MAX, description: `Max rows, default ${SEARCH_LIMIT_MAX}` },
       },
       required: ["query"],
     },
@@ -193,31 +199,35 @@ export async function runTool(x: ToolContext, name: ToolName, input: unknown): P
   switch (name) {
     case "list_articles": {
       const args = listArticlesInput.parse(input)
-      const rows = await listArticles(x.newsTable, args)
-      return {
-        count: rows.length,
-        capped: rows.length > LIST_CAP,
-        articles: rows.slice(0, LIST_CAP).map(compactArticle),
-      }
+      const rows = await listArticles(x.newsTable, {
+        ...args,
+        limit: Math.min(args.limit ?? LIST_CAP, LIST_CAP),
+      })
+      const articles = rows.slice(0, LIST_CAP).map(compactArticle)
+      return { count: articles.length, capped: false, articles }
     }
 
     case "semantic_search": {
       const args = semanticSearchInput.parse(input)
-      const result = await semanticSearchAdmin({ ...args, limit: Math.min(args.limit ?? SEARCH_CAP, SEARCH_CAP) })
-      return result
+      return await semanticSearchAdmin({
+        ...args,
+        limit: Math.min(args.limit ?? SEARCH_CAP, SEARCH_CAP),
+        deadline: x.deadline,
+      })
     }
 
     case "search_articles": {
       const args = searchArticlesInput.parse(input)
       const result = await searchArticles(x.newsTable, args.query, {
         status: args.status,
-        limit: args.limit,
+        limit: Math.min(args.limit ?? SEARCH_CAP, SEARCH_CAP),
       })
+      const articles = result.articles.slice(0, SEARCH_CAP).map(compactArticle)
       return {
-        count: result.articles.length,
+        count: articles.length,
         scanned: result.scanned,
         complete: result.complete,
-        articles: result.articles.slice(0, SEARCH_CAP).map(compactArticle),
+        articles,
       }
     }
 
@@ -245,7 +255,10 @@ export async function runTool(x: ToolContext, name: ToolName, input: unknown): P
 
     case "usage_report": {
       const { hours } = usageReportInput.parse(input)
-      return await getUsageReport(hours ?? 24)
+      const budgetMs = x.deadline
+        ? Math.max(1000, Math.min(15_000, x.deadline - Date.now()))
+        : 15_000
+      return await getUsageReport(hours ?? 24, undefined, budgetMs)
     }
 
     default: {

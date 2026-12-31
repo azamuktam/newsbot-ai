@@ -4,11 +4,16 @@ import { summarizeArticle } from "../ai/summary.js";
 import { getSecret } from "../secrets.js";
 import { Trace } from "../utils/trace.js";
 import { escapeHtml, truncatePlain } from "../utils/html.js";
-import { parseEmbedding } from "../dedup/dedup.js";
-import { findRecentDuplicate } from "../dedup/pgDedup.js";
-import { createPool, ensureSchema } from "../rag/pgvector.js";
-import { recordCooldownBypass } from "../db/state.js";
-import { decidePost } from "./cooldown.js";
+import { normalizeHeadline, normalizeNewlines } from "../utils/text.js";
+import { findDuplicate, parseEmbedding, SIMILARITY_THRESHOLD } from "../dedup/dedup.js";
+import { getPostedRecentArticles } from "../db/articles.js";
+import { createPool, ensureSchema, upsertVectors } from "../rag/pgvector.js";
+import { completePostingSlot, evaluateCooldown, releasePostingSlot, reservePostingSlot } from "./cooldown.js";
+import {
+  markArticleSearchIndexed,
+  markArticleSearchIndexError,
+  markArticleUncertain,
+} from "../db/workflow.js";
 import {
   claimConfirmedPosting,
   claimForPosting,
@@ -21,7 +26,6 @@ import {
   markArticlePostingFailed,
   updateArticleAIFields,
   updateArticleStatus,
-  updateLastPostedAt,
 } from "./db.js";
 import { sendTelegramMessage, sendTelegramPhoto, type InlineButton } from "../telegram/send.js";
 import type { Article, ChannelState } from "../types.js";
@@ -73,24 +77,26 @@ export function buildCaption(
   const cleanId = channel.id.replace(/^@/, "");
   const name = escapeHtml(channel.name ?? channel.id);
   const linkTag = `<a href="https://t.me/${cleanId}">${name}</a>`;
-  const escHead = escapeHtml(headline);
+  const cleanHeadline = normalizeHeadline(headline);
+  const cleanSummary = normalizeNewlines(summary).trim();
+  const escHead = escapeHtml(cleanHeadline);
   const prefix = `<b>${escHead}</b>\n\n`;
   const suffix = `\n\n${linkTag}`;
   const room = maxChars - prefix.length - suffix.length;
 
   let body = "";
   if (room > 0) {
-    if (escapeHtml(summary).length <= room) {
-      body = escapeHtml(summary);
+    if (escapeHtml(cleanSummary).length <= room) {
+      body = escapeHtml(cleanSummary);
     } else {
       let lo = 0;
-      let hi = summary.length;
+      let hi = cleanSummary.length;
       while (lo < hi) {
         const mid = Math.ceil((lo + hi) / 2);
-        if (escapeHtml(truncatePlain(summary, mid)).length <= room) lo = mid;
+        if (escapeHtml(truncatePlain(cleanSummary, mid)).length <= room) lo = mid;
         else hi = mid - 1;
       }
-      body = escapeHtml(truncatePlain(summary, Math.max(1, lo)));
+      body = escapeHtml(truncatePlain(cleanSummary, Math.max(1, lo)));
     }
   }
   return prefix + body + suffix;
@@ -101,10 +107,20 @@ export type PosterOutcome =
   | { kind: "skipped"; slug: string; reason: string }
   | { kind: "flagged"; slug: string; duplicateSlug: string; similarity: number }
   | { kind: "posted"; slug: string; messageId: number; score: number }
+  | { kind: "uncertain"; slug: string; messageId?: number; error: string }
   | { kind: "dry_run"; slug: string; score: number; caption: string };
 
 export interface PosterOptions {
   dryRun?: boolean;
+}
+
+interface Enrichment {
+  headline: string;
+  summary: string;
+  headlineRu: string;
+  summaryRu: string;
+  embedding: string;
+  vector: number[];
 }
 
 export async function postUnpostedArticle(
@@ -115,7 +131,8 @@ export async function postUnpostedArticle(
   const trace = new Trace("post.article");
   let slug: string | undefined;
   let claimed = false;
-  let bypassed = false;
+  let slotOwner: string | undefined;
+  let reservedBypass = false;
 
   try {
     const candidates = await trace.span("pick", () =>
@@ -127,20 +144,19 @@ export async function postUnpostedArticle(
     }
     candidates.sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
 
+    const channel = await trace.span("channel", () => getChannelState(cfg.stateTable, cfg.channelId));
     let selected: Article | null = null;
     let score = 0;
 
     for (const candidate of candidates) {
       score = candidate.score ?? 0;
-      const channel = await trace.span("channel", () => getChannelState(cfg.stateTable, cfg.channelId));
-      const decision = await decidePost(cfg.stateTable, cfg.channelId, score);
+      const decision = evaluateCooldown(channel, score, new Date());
       if (decision.skip) {
         console.log(`Skipping ${candidate.slug} (score ${score}): ${decision.reason}`);
         trace.emit({ category, slug: candidate.slug, score, outcome: "cooldown", reason: decision.reason });
         return { kind: "skipped", slug: candidate.slug, reason: decision.reason };
       }
       if (decision.bypassed) console.log(`Cooldown bypass eligible for ${candidate.slug} (score ${score})`);
-      bypassed = decision.bypassed;
 
       if (options.dryRun) {
         selected = candidate;
@@ -164,26 +180,31 @@ export async function postUnpostedArticle(
       return { kind: "empty" };
     }
 
-    const channel = await getChannelState(cfg.stateTable, cfg.channelId);
-
     const hasAI = selected.enriched === true || Boolean(selected.headline && selected.embedding);
     if (!hasAI) {
-      await trace.span("enrich", () => enrichArticle(cfg, selected as Article, channel));
+      const enrichment = await trace.span("enrich", () =>
+        computeEnrichment(cfg, selected as Article, channel),
+      );
+      if (!options.dryRun) {
+        await updateArticleAIFields(cfg.newsTable, selected.slug, {
+          headline: enrichment.headline,
+          summary: enrichment.summary,
+          headlineRu: enrichment.headlineRu,
+          summaryRu: enrichment.summaryRu,
+          embedding: enrichment.embedding,
+        });
+      }
+      applyEnrichment(selected, enrichment);
     }
 
     const vector = parseEmbedding(selected.embedding ?? "");
     if (!vector) throw new Error(`article ${selected.slug} has an invalid embedding`);
 
-    const pool = createPool();
-    let duplicate;
-    try {
-      await ensureSchemaOnce(pool);
-      duplicate = await trace.span("dedup", () =>
-        findRecentDuplicate(pool, vector, category, { excludeSlug: selected?.slug }),
-      );
-    } finally {
-      await pool.end().catch(() => {});
-    }
+    // Dedup against recent posted/confirmed records in DynamoDB using the
+    // actual delivery time (postedAt) rather than the source publication date.
+    const duplicate = await trace.span("dedup", () =>
+      findRecentDuplicateInTable(cfg.newsTable, category, selected as Article, vector, cfg.indexName),
+    );
 
     const caption = buildCaption(
       selected.headline ?? selected.title,
@@ -219,32 +240,79 @@ export async function postUnpostedArticle(
       return { kind: "dry_run", slug: selected.slug, score, caption };
     }
 
+    // Reserve the channel slot atomically. This re-checks cooldown/bypass
+    // conditions and consumes the hourly bypass before delivery.
+    const reservation = await trace.span("slot", () =>
+      reservePostingSlot(cfg.stateTable, cfg.channelId, { score }),
+    );
+    if (!reservation.acquired) {
+      await releasePostingClaim(cfg.newsTable, selected.slug, "none", "scored").catch(() => {});
+      claimed = false;
+      console.log(`Skipping ${selected.slug}: ${reservation.reason}`);
+      trace.emit({ category, slug: selected.slug, score, outcome: "slot_unavailable", reason: reservation.reason });
+      return { kind: "skipped", slug: selected.slug, reason: reservation.reason };
+    }
+    slotOwner = reservation.owner;
+    reservedBypass = reservation.bypassed;
+
     const token = await getSecret("/newsbot/telegram-bot-token", "TELEGRAM_BOT_TOKEN");
     // From here on the article must not be marked failed: the message may already be live.
-    const msg = await trace.span("send", () => {
-      const a = selected as Article;
-      return a.thumbnail
-        ? sendTelegramPhoto(token, channel.id, a.thumbnail, caption)
-        : sendTelegramMessage(token, channel.id, caption);
-    });
+    let msg;
+    try {
+      msg = await trace.span("send", () => {
+        const a = selected as Article;
+        return a.thumbnail
+          ? sendTelegramPhoto(token, channel.id, a.thumbnail, caption)
+          : sendTelegramMessage(token, channel.id, caption);
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      await releasePostingSlot(cfg.stateTable, cfg.channelId, slotOwner).catch(() => {});
+      slotOwner = undefined;
+      if (isUncertainDeliveryError(err)) {
+        await markArticleUncertain(cfg.newsTable, selected.slug, { error: message }).catch((e) =>
+          console.error(`Failed to mark ${selected.slug} delivery uncertain:`, e),
+        );
+        claimed = false;
+        trace.emit({ category, slug: selected.slug, score, outcome: "uncertain", error: message });
+        return { kind: "uncertain", slug: selected.slug, error: message };
+      }
+      throw err;
+    }
     claimed = false;
 
     try {
       await markPostedWithRetry(cfg.newsTable, selected.slug, msg.message_id);
     } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
       console.error(
         `CRITICAL: posted ${selected.slug} as message ${msg.message_id} but failed to mark it posted in DynamoDB:`,
         err,
       );
-    }
-    await updateLastPostedAt(cfg.stateTable, channel.id, new Date()).catch((err) =>
-      console.error(`Failed to update lastPostedAt for ${channel.id}:`, err),
-    );
-    if (bypassed) {
-      await recordCooldownBypass(cfg.stateTable, channel.id, new Date()).catch((err) =>
-        console.error(`Failed to record cooldown bypass for ${channel.id}:`, err),
+      await markArticleUncertain(cfg.newsTable, selected.slug, {
+        messageId: msg.message_id,
+        error: `posted as message ${msg.message_id} but failed to finalize in DynamoDB: ${message}`,
+      }).catch((e) => console.error(`Failed to mark ${selected.slug} uncertain after finalize failure:`, e));
+      await completePostingSlot(cfg.stateTable, cfg.channelId, slotOwner, new Date()).catch((e) =>
+        console.error(`Failed to finalize posting slot for ${channel.id}:`, e),
       );
+      slotOwner = undefined;
+      trace.emit({ category, slug: selected.slug, score, outcome: "uncertain", messageId: msg.message_id, error: message });
+      return { kind: "uncertain", slug: selected.slug, messageId: msg.message_id, error: message };
     }
+
+    const completed = await completePostingSlot(cfg.stateTable, cfg.channelId, slotOwner, new Date()).catch(
+      (err) => {
+        console.error(`Failed to update lastPostedAt for ${channel.id}:`, err);
+        return false;
+      },
+    );
+    if (!completed) console.warn(`Posting slot owner mismatch for ${channel.id} after posting ${selected.slug}`);
+    slotOwner = undefined;
+
+    await indexPostedArticle(cfg, selected as Article, vector).catch((err) =>
+      console.error(`Failed to index posted article ${selected?.slug} in pgvector:`, err),
+    );
 
     trace.emit({
       category,
@@ -252,13 +320,17 @@ export async function postUnpostedArticle(
       score,
       outcome: "posted",
       messageId: msg.message_id,
-      bypassed,
+      bypassed: reservedBypass,
     });
     console.log(`Posted ${selected.slug} to ${channel.id} (score ${score}, message ${msg.message_id})`);
     return { kind: "posted", slug: selected.slug, messageId: msg.message_id, score };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     trace.emit({ category, slug, outcome: "error", error: message });
+    if (slotOwner) {
+      await releasePostingSlot(cfg.stateTable, cfg.channelId, slotOwner).catch(() => {});
+      slotOwner = undefined;
+    }
     if (claimed && slug) {
       await markArticlePostingFailed(cfg.newsTable, slug).catch((e) =>
         console.error(`Failed to mark ${slug} posting failed:`, e),
@@ -266,6 +338,17 @@ export async function postUnpostedArticle(
     }
     throw err;
   }
+}
+
+function isUncertainDeliveryError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (err.name === "AbortError" || err.name === "TimeoutError") return true;
+  const cause = (err as { cause?: unknown }).cause;
+  const causeName = cause instanceof Error ? cause.name : "";
+  if (causeName === "AbortError" || causeName === "TimeoutError") return true;
+  return /fetch failed|timeout|timed out|socket|network|aborted|ECONNRESET|ETIMEDOUT/i.test(
+    `${err.name} ${err.message} ${causeName}`,
+  );
 }
 
 async function markPostedWithRetry(newsTable: string, slug: string, messageId: number): Promise<void> {
@@ -283,42 +366,50 @@ async function markPostedWithRetry(newsTable: string, slug: string, messageId: n
   throw lastErr;
 }
 
-async function enrichArticle(cfg: PosterConfig, article: Article, channel: ChannelState): Promise<void> {
+async function computeEnrichment(
+  cfg: PosterConfig,
+  article: Article,
+  channel: ChannelState,
+): Promise<Enrichment> {
   const client = await createDeepSeekClient(cfg.deepseekApiUrl);
   const prompt = channel.prompt?.trim() || DEFAULT_SUMMARY_PROMPT;
   const summary = await summarizeArticle({ client, model: cfg.model, article, systemPrompt: prompt });
 
   const openai = await createEmbeddingClient();
   const [vector] = await embedTexts(openai, [embeddingTextFor(summary)]);
-  const embedding = JSON.stringify(vector);
-
-  await updateArticleAIFields(cfg.newsTable, article.slug, {
+  return {
     headline: summary.headline,
     summary: summary.summary,
     headlineRu: summary.headlineRu,
     summaryRu: summary.summaryRu,
-    embedding,
-  });
+    embedding: JSON.stringify(vector),
+    vector,
+  };
+}
 
-  article.headline = summary.headline;
-  article.summary = summary.summary;
-  article.headlineRu = summary.headlineRu;
-  article.summaryRu = summary.summaryRu;
-  article.embedding = embedding;
+function applyEnrichment(article: Article, enrichment: Enrichment): void {
+  article.headline = enrichment.headline;
+  article.summary = enrichment.summary;
+  article.headlineRu = enrichment.headlineRu;
+  article.summaryRu = enrichment.summaryRu;
+  article.embedding = enrichment.embedding;
 }
 
 async function flagForReview(
   cfg: PosterConfig,
   article: Article,
-  _channel: ChannelState,
-  duplicate: { slug: string; similarity: number; link?: string },
+  channel: ChannelState,
+  duplicate: { slug: string; similarity: number; link?: string; messageId?: number },
   caption: string,
 ): Promise<void> {
   const token = await getSecret("/newsbot/admin-bot-token", "ADMIN_BOT_TOKEN");
   const adminChatId = await getSecret("/newsbot/chat-id", "CHAT_ID");
+  const duplicateLink = duplicate.messageId
+    ? `https://t.me/${channel.id.replace(/^@/, "")}/${duplicate.messageId}`
+    : duplicate.link ?? "n/a";
   const reviewCaption =
     `⚠️ Similar to posted article ${duplicate.slug} (${duplicate.similarity.toFixed(2)})\n` +
-    `Check here: ${duplicate.link ?? "n/a"}\n\n${caption}`;
+    `Check here: ${duplicateLink}\n\n${caption}`;
   const keyboard: InlineButton[][] = [
     [
       { text: "✅ Confirm", callback_data: `confirm:${article.slug}` },
@@ -340,8 +431,23 @@ export async function postConfirmedArticle(cfg: PosterConfig, slug: string): Pro
     console.log(`Article ${slug} already has messageId ${article.messageId}, skipping`);
     return;
   }
+
+  // Manual approvals bypass the scheduled cooldown/bypass window, but still
+  // use the per-channel posting slot so no two sends can overlap. The slot is
+  // serialized with scheduled posts and manual approvals update lastPostedAt.
+  const reservation = await reservePostingSlot(cfg.stateTable, cfg.channelId, {
+    score: article.score ?? 0,
+    manual: true,
+  });
+  if (!reservation.acquired) {
+    console.log(`Article ${slug} queued for retry: ${reservation.reason}`);
+    return;
+  }
+  const slotOwner = reservation.owner;
+
   const got = await claimConfirmedPosting(cfg.newsTable, slug);
   if (!got) {
+    await releasePostingSlot(cfg.stateTable, cfg.channelId, slotOwner).catch(() => {});
     console.log(`Article ${slug} is already being posted or already posted, skipping`);
     return;
   }
@@ -358,6 +464,14 @@ export async function postConfirmedArticle(cfg: PosterConfig, slug: string): Pro
       ? await sendTelegramPhoto(token, channel.id, article.thumbnail, caption)
       : await sendTelegramMessage(token, channel.id, caption);
   } catch (err) {
+    await releasePostingSlot(cfg.stateTable, cfg.channelId, slotOwner).catch(() => {});
+    const message = err instanceof Error ? err.message : String(err);
+    if (isUncertainDeliveryError(err)) {
+      await markArticleUncertain(cfg.newsTable, slug, { error: message }).catch((e) =>
+        console.error(`Failed to mark ${slug} delivery uncertain:`, e),
+      );
+      throw err;
+    }
     await markArticlePostingFailed(cfg.newsTable, slug).catch(() => {});
     await updateArticleStatus(cfg.newsTable, slug, "sent_confirm_failed").catch((e) =>
       console.error(`Failed to mark ${slug} sent_confirm_failed:`, e),
@@ -368,15 +482,96 @@ export async function postConfirmedArticle(cfg: PosterConfig, slug: string): Pro
   try {
     await markPostedWithRetry(cfg.newsTable, article.slug, msg.message_id);
   } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
     console.error(
       `CRITICAL: posted confirmed ${slug} as message ${msg.message_id} but failed to mark it posted in DynamoDB:`,
       err,
     );
+    await markArticleUncertain(cfg.newsTable, slug, {
+      messageId: msg.message_id,
+      error: `posted as message ${msg.message_id} but failed to finalize in DynamoDB: ${message}`,
+    }).catch((e) => console.error(`Failed to mark ${slug} uncertain after finalize failure:`, e));
+    await completePostingSlot(cfg.stateTable, cfg.channelId, slotOwner, new Date()).catch((e) =>
+      console.error(`Failed to finalize posting slot for ${channel.id}:`, e),
+    );
+    return;
   }
-  await updateLastPostedAt(cfg.stateTable, channel.id, new Date()).catch((err) =>
+  await completePostingSlot(cfg.stateTable, cfg.channelId, slotOwner, new Date()).catch((err) =>
     console.error(`Failed to update lastPostedAt for ${channel.id}:`, err),
   );
+  const vector = parseEmbedding(article.embedding ?? "");
+  if (vector) {
+    await indexPostedArticle(cfg, article, vector).catch((err) =>
+      console.error(`Failed to index confirmed article ${slug} in pgvector:`, err),
+    );
+  } else {
+    await markArticleSearchIndexError(cfg.newsTable, slug, "article has no valid embedding").catch(() => {});
+    console.warn(`Confirmed article ${slug} has no valid embedding; skipping pgvector index`);
+  }
   console.log(`Posted confirmed article ${slug} (message ${msg.message_id})`);
+}
+
+async function findRecentDuplicateInTable(
+  newsTable: string,
+  category: string,
+  article: Article,
+  vector: number[],
+  indexName: string,
+): Promise<{
+  slug: string;
+  title: string;
+  link?: string;
+  messageId?: number;
+  publishedAt: string;
+  similarity: number;
+} | null> {
+  const posted = await getPostedRecentArticles(newsTable, category, undefined, indexName);
+  const candidates = posted
+    .filter((candidate) => candidate.slug !== article.slug)
+    .flatMap((candidate) =>
+      typeof candidate.embedding === "string" ? [{ ...candidate, embedding: candidate.embedding }] : [],
+    );
+  const match = findDuplicate(vector, candidates, SIMILARITY_THRESHOLD);
+  if (!match) return null;
+  return {
+    slug: match.article.slug,
+    title: match.article.title ?? match.article.headline ?? "",
+    link: match.article.link,
+    messageId: match.article.messageId,
+    publishedAt: match.article.publishedAt ?? "",
+    similarity: match.similarity,
+  };
+}
+
+export async function indexPostedArticle(cfg: PosterConfig, article: Article, vector: number[]): Promise<void> {
+  const pool = createPool();
+  try {
+    await ensureSchemaOnce(pool);
+    await upsertVectors(pool, [
+      {
+        slug: article.slug,
+        category: article.category ?? cfg.category,
+        status: "confirmed",
+        publishedAt: article.publishedAt,
+        title: article.headline ?? article.title,
+        description: article.description ?? null,
+        link: article.link,
+        embedding: vector,
+      },
+    ]);
+    await markArticleSearchIndexed(cfg.newsTable, article.slug).catch((err) =>
+      console.warn(`Failed to mark ${article.slug} search-indexed in DynamoDB:`, err),
+    );
+  } catch (err) {
+    await markArticleSearchIndexError(
+      cfg.newsTable,
+      article.slug,
+      err instanceof Error ? err.message : String(err),
+    ).catch(() => {});
+    throw err;
+  } finally {
+    await pool.end().catch(() => {});
+  }
 }
 
 function requireEnv(name: string): string {

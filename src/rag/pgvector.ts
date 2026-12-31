@@ -92,6 +92,7 @@ export interface SearchOptions {
   category?: string;
   status?: string;
   since?: string;
+  deadline?: number;
 }
 
 export async function semanticSearch(
@@ -127,6 +128,7 @@ export async function semanticSearch(
      ORDER BY embedding <=> $1::vector
      LIMIT $${params.length}`,
     params,
+    { deadline: options.deadline },
   );
 
   return rows.map((row) => ({

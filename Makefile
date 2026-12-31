@@ -15,7 +15,7 @@ RDS_CLUSTER_ARN ?=
 RDS_SECRET_ARN ?=
 RDS_DATABASE ?=
 
-.PHONY: help login whoami typecheck build deploy deploy-reset logs invoke smoke set-token secrets webhook-url set-webhook delete-webhook seed
+.PHONY: help login whoami typecheck build deploy deploy-reset migrate logs invoke smoke set-token secrets webhook-url set-webhook delete-webhook seed
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-14s %s\n", $$1, $$2}'
@@ -51,6 +51,13 @@ deploy: build ## Deploy the admin agent stack (needs ADMIN_CHAT_IDS, ADMIN_WEBHO
 			$(if $(POSTER_SCHEDULE),PosterSchedule=$(POSTER_SCHEDULE)) \
 			$(if $(SCORE_SCHEDULE),ScoreSchedule=$(SCORE_SCHEDULE)) \
 			$(if $(FETCH_SCHEDULE),FetchSchedule=$(FETCH_SCHEDULE))
+	@$(MAKE) --no-print-directory migrate $(if $(PROFILE),PROFILE=$(PROFILE))
+
+migrate: ## Apply pgvector schema migration to the stack database
+	@CLUSTER=$$($(AWS) cloudformation describe-stacks --stack-name $(STACK) --region $(REGION) --query "Stacks[0].Outputs[?OutputKey=='ClusterArn'].OutputValue" --output text) && \
+	SECRET=$$($(AWS) cloudformation describe-stacks --stack-name $(STACK) --region $(REGION) --query "Stacks[0].Outputs[?OutputKey=='SecretArn'].OutputValue" --output text) && \
+	RDS_CLUSTER_ARN="$$CLUSTER" RDS_SECRET_ARN="$$SECRET" RDS_DATABASE=newsbot AWS_REGION=$(REGION) \
+		$(if $(PROFILE),AWS_PROFILE=$(PROFILE) ,) npx tsx src/cli/migrate.ts
 
 deploy-reset: ## Delete the stack and deploy again
 	$(if $(PROFILE),AWS_PROFILE=$(PROFILE) AWS_SDK_LOAD_CONFIG=1 ,)sam delete --stack-name $(STACK) --region $(REGION)

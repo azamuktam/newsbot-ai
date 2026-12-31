@@ -9,8 +9,9 @@ import { addUsage, EMPTY_USAGE, estimateCost, type Usage as CostUsage } from "..
 import { Trace } from "../../utils/trace.js";
 import { loadAdminConfig } from "../config.js";
 import { SYSTEM_PROMPT } from "../agent.js";
-import { RepeatGuard, budgetStopReason, MAX_STEPS, TOTAL_BUDGET_MS } from "../limits.js";
+import { RepeatGuard, budgetStopReason, MAX_STEPS, REPLY_RESERVE_MS, TOTAL_BUDGET_MS } from "../limits.js";
 import { formatMemoryPrompt, getMemories } from "../memory.js";
+import { serializeToolResult } from "../result.js";
 import {
   adminTools,
   getArticleInput,
@@ -75,8 +76,7 @@ async function executeTool(ctx: ToolContext, name: string, input: unknown): Prom
   }
   try {
     const result = await runTool(ctx, name, input);
-    const json = JSON.stringify(result);
-    return json.length > MAX_TOOL_RESULT_CHARS ? `${json.slice(0, MAX_TOOL_RESULT_CHARS)}... (truncated)` : json;
+    return serializeToolResult(result);
   } catch (err) {
     return `Error: ${err instanceof Error ? err.message : String(err)}`;
   }
@@ -84,10 +84,12 @@ async function executeTool(ctx: ToolContext, name: string, input: unknown): Prom
 
 export async function runLangGraphAgent(input: { chatId: number; text: string }): Promise<AgentResult> {
   const cfg = loadAdminConfig();
+  const deadline = Date.now() + TOTAL_BUDGET_MS;
   const ctx: ToolContext = {
     newsTable: cfg.newsTable,
     stateTable: cfg.stateTable,
     channelId: cfg.channelId,
+    deadline: deadline - REPLY_RESERVE_MS,
   };
   const trace = new Trace("admin.agent.langgraph");
 
@@ -120,7 +122,6 @@ export async function runLangGraphAgent(input: { chatId: number; text: string })
   }
 
   const repeatGuard = new RepeatGuard();
-  const deadline = Date.now() + TOTAL_BUDGET_MS;
   const initialSlugs = [...input.text.matchAll(SLUG_PATTERN)].map((m) => m[0]);
 
   const graph = new StateGraph(AgentState)

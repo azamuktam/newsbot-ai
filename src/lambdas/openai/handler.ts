@@ -25,6 +25,17 @@ export const handler = async (): Promise<void> => {
     console.log(`No unscored ${cfg.category} articles`);
     return;
   }
+  const oldest = articles[0];
+  const oldestAgeHours = oldest?.publishedAt
+    ? Math.max(0, (Date.now() - Date.parse(oldest.publishedAt)) / 3_600_000)
+    : null;
+  console.log(
+    `Scoring ${articles.length} ${cfg.category} draft(s); oldest=${oldest.slug}` +
+      (oldestAgeHours !== null ? ` age=${oldestAgeHours.toFixed(1)}h` : ""),
+  );
+  if (oldestAgeHours !== null && oldestAgeHours >= 18) {
+    console.warn(`Oldest draft ${oldest.slug} is ${oldestAgeHours.toFixed(1)}h old; backlog approaching 24h expiry`);
+  }
 
   const claimed = [];
   for (const article of articles) {

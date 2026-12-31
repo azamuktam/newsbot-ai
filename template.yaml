@@ -253,6 +253,7 @@ Resources:
             - Effect: Allow
               Action:
                 - dynamodb:PutItem
+                - dynamodb:GetItem
               Resource:
                 - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${NewsTableName}"
     Metadata:
@@ -292,24 +293,49 @@ Resources:
       Environment:
         Variables:
           NEWS_TABLE: !Ref NewsTableName
+          STATE_TABLE: !Ref StateTableName
+          TELEGRAM_CHANNEL_ID: !Ref TelegramChannelId
+          POSTED_PUBLISHED_AT_INDEX: PostedPublishedAtIndex
+          RDS_CLUSTER_ARN: !If
+            - UseDatabase
+            - !If [CreateDb, !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:cluster:${NewsbotCluster}", !Ref RdsClusterArn]
+            - !Ref "AWS::NoValue"
+          RDS_SECRET_ARN: !If
+            - UseDatabase
+            - !If [CreateDb, !GetAtt [NewsbotCluster, MasterUserSecret.SecretArn], !Ref RdsSecretArn]
+            - !Ref "AWS::NoValue"
+          RDS_DATABASE: !If [UseDatabase, !If [CreateDb, !Ref DbName, !Ref RdsDatabase], !Ref "AWS::NoValue"]
       Events:
         Schedule:
           Type: Schedule
           Properties:
             Schedule: "rate(15 minutes)"
       Policies:
-        - DynamoDBReadPolicy:
+        - DynamoDBCrudPolicy:
             TableName: !Ref NewsTableName
-        - Statement:
-            - Effect: Allow
-              Action:
-                - dynamodb:UpdateItem
-              Resource:
-                - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${NewsTableName}"
+        - DynamoDBCrudPolicy:
+            TableName: !Ref StateTableName
         - SSMParameterReadPolicy:
             ParameterName: newsbot/admin-bot-token
         - SSMParameterReadPolicy:
             ParameterName: newsbot/chat-id
+        - SSMParameterReadPolicy:
+            ParameterName: newsbot/telegram-bot-token
+        - !If
+            - UseDatabase
+            - Statement:
+                - Effect: Allow
+                  Action:
+                    - rds-data:ExecuteStatement
+                    - rds-data:BatchExecuteStatement
+                  Resource:
+                    - !If [CreateDb, !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:cluster:${NewsbotCluster}", !Ref RdsClusterArn]
+                    - !If [CreateDb, !GetAtt [NewsbotCluster, MasterUserSecret.SecretArn], !Ref RdsSecretArn]
+                - Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                  Resource: !If [CreateDb, !GetAtt [NewsbotCluster, MasterUserSecret.SecretArn], !Ref RdsSecretArn]
+            - !Ref "AWS::NoValue"
     Metadata:
       BuildMethod: esbuild
       BuildProperties:

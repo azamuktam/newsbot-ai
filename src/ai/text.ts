@@ -1,6 +1,6 @@
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
-import { Agent } from "undici";
+import { Agent, fetch as undiciFetch } from "undici";
 import { Readability } from "@mozilla/readability";
 import { parseHTML } from "linkedom";
 
@@ -134,41 +134,55 @@ export async function fetchArticleText(url: string): Promise<string> {
   const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
   let validated = await assertPublicUrl(url);
   let current = validated.url;
-  let res: Response | null = null;
+  let res: Awaited<ReturnType<typeof undiciFetch>> | null = null;
+  let activeDispatcher: Agent | null = null;
 
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const dispatcher = pinnedDispatcher(validated.addresses);
-    try {
-      res = await fetch(current, {
+  try {
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      const dispatcher = pinnedDispatcher(validated.addresses);
+      activeDispatcher = dispatcher;
+      // Use undici's own fetch: the global fetch is backed by Node's bundled
+      // undici, which is a different major version from the npm Agent above.
+      res = await undiciFetch(current, {
         signal,
         redirect: "manual",
         dispatcher,
         headers: { "user-agent": "Mozilla/5.0 (compatible; newsbot/1.0)" },
-      } as RequestInit);
-    } finally {
-      await dispatcher.close().catch(() => {});
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get("location");
+        await res.body?.cancel().catch(() => {});
+        await dispatcher.close().catch(() => {});
+        activeDispatcher = null;
+        res = null;
+        if (!location) break;
+        if (hop === MAX_REDIRECTS) throw new Error(`too many redirects for ${url}`);
+        validated = await assertPublicUrl(new URL(location, current).toString());
+        current = validated.url;
+        continue;
+      }
+      break;
     }
-    if (res.status >= 300 && res.status < 400) {
-      const location = res.headers.get("location");
+
+    if (!res) throw new Error(`no response for ${url}`);
+    if (!res.ok) {
       await res.body?.cancel().catch(() => {});
-      if (!location) break;
-      if (hop === MAX_REDIRECTS) throw new Error(`too many redirects for ${url}`);
-      validated = await assertPublicUrl(new URL(location, current).toString());
-      current = validated.url;
-      continue;
+      throw new Error(`http status ${res.status} for ${url}`);
     }
-    break;
+
+    // Keep the dispatcher alive until the body has been fully read or
+    // cancelled; closing it before reading can stall streaming responses.
+    const html = await readCapped(res, MAX_HTML_BYTES);
+    await activeDispatcher?.close().catch(() => {});
+    activeDispatcher = null;
+    const { document } = parseHTML(html);
+    const article = new Readability(document as never).parse();
+    const text = article?.textContent?.trim() ?? "";
+    if (!text) throw new Error(`no readable text at ${url}`);
+    return text;
+  } finally {
+    await activeDispatcher?.close().catch(() => {});
   }
-
-  if (!res) throw new Error(`no response for ${url}`);
-  if (!res.ok) throw new Error(`http status ${res.status} for ${url}`);
-
-  const html = await readCapped(res, MAX_HTML_BYTES);
-  const { document } = parseHTML(html);
-  const article = new Readability(document as never).parse();
-  const text = article?.textContent?.trim() ?? "";
-  if (!text) throw new Error(`no readable text at ${url}`);
-  return text;
 }
 
 const ABBREVIATIONS = new Set([

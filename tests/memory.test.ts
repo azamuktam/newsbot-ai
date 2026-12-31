@@ -12,7 +12,9 @@ const sendMock = vi.fn(async (cmd: { input: Record<string, any> }) => {
   }
   return {};
 });
-vi.mock("../src/db/client.js", () => ({ ddb: { send: (cmd: unknown) => sendMock(cmd) } }));
+vi.mock("../src/db/client.js", () => ({
+  ddb: { send: (cmd: unknown) => sendMock(cmd as { input: Record<string, any> }) },
+}));
 
 import {
   parseMemoryCommand,

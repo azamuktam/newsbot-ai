@@ -2,6 +2,10 @@ import { createInterface } from "node:readline";
 import { handleMcpRequest } from "../mcp/server.js";
 import type { ToolContext } from "../admin/tools.js";
 
+// MCP uses stdout strictly for JSON-RPC. Route all diagnostic logging to stderr.
+console.log = (...args: unknown[]) => console.error(...args);
+console.info = (...args: unknown[]) => console.error(...args);
+
 const ctx: ToolContext = {
   newsTable: process.env.NEWS_TABLE ?? "NewsbotData",
   stateTable: process.env.STATE_TABLE ?? "NewsbotState",

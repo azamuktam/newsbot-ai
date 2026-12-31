@@ -7,12 +7,12 @@ This page shows **how each claim about NewsBot is tested** and where to find the
 | Check | Command | What it proves | Result |
 | --- | --- | --- | --- |
 | Typecheck | `npx tsc --noEmit` | No type errors across src + tests | clean |
-| Unit tests | `npm test` (vitest) | Pure logic + mocked state transitions | 84/84 pass |
+| Unit tests | `npm test` (vitest) | Pure logic + mocked state transitions | 117/117 pass |
 | SAM template | `sam validate` | Template is valid | pass |
 
 Unit test files and focus:
 - `tests/pure.test.ts` — `firstNSentences` (abbreviations, decimals), `chunkText` (overlap, coverage, empty input), `reciprocalRankFusion` (scores, weights), `buildCaption` (HTML escaping, 1024-char truncation before closing tags), `decidePost` (50 min cooldown, bypass once/hour), html helpers
-- `tests/poster.test.ts` — poster state machine with mocked DynamoDB/Telegram/dedup: post → mark posted; send failure → `posted=failed`; mark-posted failure after send does NOT mark failed; duplicate → `sent_for_confirmation` via admin bot; claim conflict skips; cooldown skip; bypass recorded only after successful high-score post
+- `tests/poster.test.ts` — poster state machine with mocked DynamoDB/Telegram/dedup: post → mark posted; send failure → `posted=failed`; mark-posted failure after send does NOT mark failed; duplicate found in recent posted DynamoDB rows → `sent_for_confirmation` via admin bot; posted article indexed in pgvector; claim conflict skips; cooldown skip; bypass recorded only after successful high-score post
 - `tests/state.test.ts` — explicit-state guards (4.1): claimForPosting conditions, markArticlePosted requires `posted=posting`, markFailed only from posting, claimConfirmedPosting requires `approval=approved`, setArticleApproval
 - `tests/fetcher.test.ts` — BBC/Guardian/Sky XML fixtures, CDATA/entity decoding, slug normalization (query/fragment/trailing slash, section URL collision), stale/invalid-date/missing-title/bad-link skipping, conditional save counting (saved/skipped/errors)
 - `tests/agent-limits.test.ts` — token (50k) and cost ($0.02) caps, unpriced model fallback, repeat guard

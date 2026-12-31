@@ -9,6 +9,13 @@ export async function getChannel(tableName: string, channelID: string): Promise<
   return out.Item as ChannelState;
 }
 
+export async function findChannelState(tableName: string, channelID: string): Promise<ChannelState | null> {
+  const out = await ddb.send(new GetCommand({ TableName: tableName, Key: { id: channelID } }));
+  return (out.Item as ChannelState | undefined) ?? null;
+}
+
+// Kept for compatibility with older callers; scheduled posts now record the
+// bypass atomically in reservePostingSlot().
 export async function recordCooldownBypass(tableName: string, channelId: string, at = new Date()): Promise<void> {
   await ddb.send(
     new UpdateCommand({

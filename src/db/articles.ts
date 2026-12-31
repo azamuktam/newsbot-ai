@@ -1,7 +1,14 @@
-import { QueryCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { QueryCommand } from "@aws-sdk/lib-dynamodb";
 import { ddb } from "./client.js";
 import type { Article } from "../types.js";
 import { rfc3339 } from "../utils/time.js";
+
+export {
+  claimDraftForScoring,
+  markScoreFailed,
+  updateScoreAndDescription,
+  type ScoreMeta,
+} from "./workflow.js";
 
 const RECENT_WINDOW_MS = 24 * 60 * 60 * 1000;
 const FAILED_RETRY_MS = 60 * 60 * 1000;
@@ -35,7 +42,8 @@ export async function getUnscoredDrafts(
           ":s": "draft",
           ":retryAfter": retryFailedAfter,
         },
-        ScanIndexForward: false,
+        // Oldest drafts first so sustained intake cannot starve older items.
+        ScanIndexForward: true,
         ExclusiveStartKey: startKey,
       }),
     );
@@ -47,94 +55,6 @@ export async function getUnscoredDrafts(
   return items.slice(0, limit);
 }
 
-export async function claimDraftForScoring(tableName: string, slug: string): Promise<boolean> {
-  try {
-    await ddb.send(
-      new UpdateCommand({
-        TableName: tableName,
-        Key: { slug },
-        UpdateExpression: "SET #st = :scoring, updatedAt = :u",
-        ConditionExpression: "#st = :draft AND posted = :draft",
-        ExpressionAttributeNames: { "#st": "status" },
-        ExpressionAttributeValues: {
-          ":scoring": "scoring",
-          ":draft": "draft",
-          ":u": rfc3339(),
-        },
-      }),
-    );
-    return true;
-  } catch (err) {
-    if (err instanceof Error && err.name === "ConditionalCheckFailedException") return false;
-    throw err;
-  }
-}
-
-export interface ScoreMeta {
-  model: string;
-  promptHash: string;
-}
-
-export async function updateScoreAndDescription(
-  tableName: string,
-  slug: string,
-  content: string,
-  score: number,
-  meta?: ScoreMeta,
-): Promise<void> {
-  const now = rfc3339();
-  const names: Record<string, string> = { "#st": "status" };
-  const values: Record<string, unknown> = {
-    ":sc": score,
-    ":d": content,
-    ":st": "scored",
-    ":u": now,
-  };
-  let update = "SET score = :sc, description = :d, #st = :st, updatedAt = :u";
-
-  if (meta) {
-    update += ", scoreModel = :m, scorePromptHash = :ph, scoredAt = :u";
-    values[":m"] = meta.model;
-    values[":ph"] = meta.promptHash;
-  }
-
-  await ddb.send(
-    new UpdateCommand({
-      TableName: tableName,
-      Key: { slug },
-      UpdateExpression: update,
-      ExpressionAttributeNames: names,
-      ExpressionAttributeValues: values,
-    }),
-  );
-}
-
-export async function markScoreFailed(
-  tableName: string,
-  slug: string,
-  error: string,
-  maxErrorChars = 500,
-): Promise<void> {
-  const now = rfc3339();
-  await ddb.send(
-    new UpdateCommand({
-      TableName: tableName,
-      Key: { slug },
-      UpdateExpression:
-        "SET lastError = :e, lastErrorAt = :t, scoreAttempts = if_not_exists(scoreAttempts, :zero) + :one, #st = :draft, updatedAt = :u",
-      ExpressionAttributeNames: { "#st": "status" },
-      ExpressionAttributeValues: {
-        ":e": error.slice(0, maxErrorChars),
-        ":t": now,
-        ":zero": 0,
-        ":one": 1,
-        ":draft": "draft",
-        ":u": now,
-      },
-    }),
-  );
-}
-
 export interface PostedArticle {
   slug: string;
   title?: string;
@@ -144,16 +64,24 @@ export interface PostedArticle {
   category?: string;
   publishedAt?: string;
   link?: string;
+  messageId?: number;
 }
 
 const POSTED_WINDOW_MS = 24 * 60 * 60 * 1000;
+// A recently-posted article can have an older source date (e.g. approved the
+// next day), so query a wider GSI range by publishedAt and filter on the
+// actual delivery time (postedAt, falling back to publishedAt for legacy rows).
+const PUBLISHED_LOOKBACK_MS = 72 * 60 * 60 * 1000;
 
 export async function getPostedRecentArticles(
   tableName: string,
   category: string,
   windowMs = POSTED_WINDOW_MS,
+  indexName = process.env.POSTED_PUBLISHED_AT_INDEX ?? "PostedPublishedAtIndex",
+  now: Date = new Date(),
 ): Promise<PostedArticle[]> {
-  const since = rfc3339(new Date(Date.now() - windowMs));
+  const since = rfc3339(new Date(now.getTime() - Math.max(PUBLISHED_LOOKBACK_MS, windowMs)));
+  const cutoff = now.getTime() - windowMs;
   const items: PostedArticle[] = [];
   let startKey: Record<string, unknown> | undefined;
 
@@ -161,7 +89,7 @@ export async function getPostedRecentArticles(
     const out = await ddb.send(
       new QueryCommand({
         TableName: tableName,
-        IndexName: "PostedPublishedAtIndex",
+        IndexName: indexName,
         KeyConditionExpression: "posted = :p AND publishedAt >= :since",
         FilterExpression: "#cat = :c AND #st = :s",
         ExpressionAttributeNames: { "#cat": "category", "#st": "status" },
@@ -176,7 +104,11 @@ export async function getPostedRecentArticles(
       }),
     );
 
-    items.push(...((out.Items ?? []) as PostedArticle[]));
+    for (const raw of (out.Items ?? []) as (PostedArticle & { postedAt?: string })[]) {
+      const deliveredAt = raw.postedAt ?? raw.publishedAt;
+      const deliveredMs = deliveredAt ? Date.parse(deliveredAt) : NaN;
+      if (!Number.isFinite(deliveredMs) || deliveredMs >= cutoff) items.push(raw);
+    }
     startKey = out.LastEvaluatedKey as Record<string, unknown> | undefined;
   } while (startKey);
 

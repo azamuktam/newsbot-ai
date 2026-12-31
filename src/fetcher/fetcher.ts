@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { XMLParser } from "fast-xml-parser";
-import { PutCommand } from "@aws-sdk/lib-dynamodb";
+import { GetCommand, PutCommand } from "@aws-sdk/lib-dynamodb";
 import { ddb } from "../db/client.js";
 import { rfc3339 } from "../utils/time.js";
 import type { Article } from "../types.js";
@@ -9,6 +9,7 @@ export interface NewsItem {
   title: string;
   link: string;
   slug: string;
+  legacySlug?: string;
   description: string;
   publishedAt: Date;
   source: string;
@@ -100,11 +101,30 @@ export function shortSlug(input: string): string {
   return createHash("sha1").update(input).digest("hex").slice(0, 12);
 }
 
-export function slugForLink(link: string): string {
+// Legacy identity hashed only the final URL segment, which collides across
+// publishers. Kept to detect already-ingested rows.
+export function legacySlugForLink(link: string): string {
   const normalized = link.split("#")[0].split("?")[0].replace(/\/+$/, "");
   const raw = extractRawSlug(link);
   if (raw) return shortSlug(raw);
   return shortSlug(normalized);
+}
+
+export function canonicalSlugForLink(link: string): string {
+  let normalized: string;
+  try {
+    const url = new URL(link);
+    url.hash = "";
+    url.search = "";
+    normalized = url.toString().replace(/\/+$/, "");
+  } catch {
+    normalized = link.split("#")[0].split("?")[0].replace(/\/+$/, "");
+  }
+  return shortSlug(normalized);
+}
+
+export function slugForLink(link: string): string {
+  return canonicalSlugForLink(link);
 }
 
 export function cleanDescription(raw: string, suffixes: string[] = []): string {
@@ -247,6 +267,7 @@ export async function fetchFeed(feed: FeedConfig, fetchImpl: typeof fetch = fetc
       title: title.slice(0, MAX_TITLE_CHARS),
       link: link.slice(0, MAX_LINK_CHARS),
       slug: slugForLink(link),
+      legacySlug: legacySlugForLink(link),
       description: feed.cleanDescription(text(item.description)),
       publishedAt,
       source: feed.source,
@@ -285,6 +306,25 @@ export async function saveNewsItems(tableName: string, items: NewsItem[]): Promi
   let next = 0;
 
   async function putOne(item: NewsItem): Promise<void> {
+    // Compatibility plan for legacy segment-hashed slugs: if an old row exists
+    // under that identity, treat the item as already ingested instead of
+    // inserting the same link again under the new canonical slug.
+    const legacySlug = item.legacySlug ?? legacySlugForLink(item.link);
+    if (legacySlug && legacySlug !== item.slug) {
+      try {
+        const existing = await ddb.send(
+          new GetCommand({ TableName: tableName, Key: { slug: legacySlug } }),
+        );
+        if (existing.Item) {
+          skipped++;
+          return;
+        }
+      } catch (err) {
+        errors.push(`${item.slug}: legacy lookup failed: ${err instanceof Error ? err.message : String(err)}`);
+        return;
+      }
+    }
+
     const publishedUnix = Math.floor(item.publishedAt.getTime() / 1000);
     const article: Article = {
       slug: item.slug,

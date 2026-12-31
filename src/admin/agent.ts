@@ -7,11 +7,10 @@ import { Trace } from "../utils/trace.js"
 import { promptHash, toolsHash } from "../version.js"
 import { loadAdminConfig } from "./config.js"
 import { adminTools, isToolName, runTool, type ToolContext } from "./tools.js"
-import { RepeatGuard, budgetStopReason, MAX_STEPS, TOTAL_BUDGET_MS } from "./limits.js"
+import { RepeatGuard, budgetStopReason, MAX_STEPS, REPLY_RESERVE_MS, TOTAL_BUDGET_MS } from "./limits.js"
 import { formatMemoryPrompt, getMemories } from "./memory.js"
 import { DeadlineError } from "../utils/deadline.js"
-
-const MAX_TOOL_RESULT_CHARS = 4000
+import { serializeToolResult } from "./result.js"
 
 export const SYSTEM_PROMPT = `You are a read-only admin assistant for a Telegram news channel.
 You can inspect articles and channel state. You cannot modify anything.
@@ -26,6 +25,7 @@ Format replies for Telegram HTML: <b>, <i>, <code> only. No Markdown tables.`
 export interface AgentInput {
   chatId: number
   text: string
+  deadline?: number
 }
 
 export interface AgentRunResult {
@@ -42,8 +42,11 @@ export async function runAgent(input: AgentInput): Promise<string> {
 
 export async function runAgentDetailed(input: AgentInput): Promise<AgentRunResult> {
   const trace = new Trace("admin.agent");
+  // Start the budget from invocation entry (before config/secret/DB setup) and
+  // keep REPLY_RESERVE_MS for the Telegram reply after the agent returns.
+  const deadline = input.deadline ?? Date.now() + TOTAL_BUDGET_MS;
   try {
-    return await runAgentCore(input, trace);
+    return await runAgentCore(input, trace, deadline);
   } catch (err) {
     trace.emit({
       chatId: input.chatId,
@@ -54,7 +57,8 @@ export async function runAgentDetailed(input: AgentInput): Promise<AgentRunResul
   }
 }
 
-async function runAgentCore(input: AgentInput, trace: Trace): Promise<AgentRunResult> {
+async function runAgentCore(input: AgentInput, trace: Trace, deadline: number): Promise<AgentRunResult> {
+  const workDeadline = deadline - REPLY_RESERVE_MS
   const cfg = loadAdminConfig()
   const client = await createDeepSeekClient(cfg.deepseekApiUrl)
 
@@ -62,6 +66,7 @@ async function runAgentCore(input: AgentInput, trace: Trace): Promise<AgentRunRe
     newsTable: cfg.newsTable,
     stateTable: cfg.stateTable,
     channelId: cfg.channelId,
+    deadline: workDeadline,
   }
 
   let systemPrompt = SYSTEM_PROMPT
@@ -73,7 +78,6 @@ async function runAgentCore(input: AgentInput, trace: Trace): Promise<AgentRunRe
   }
 
   const messages: Anthropic.MessageParam[] = [{ role: "user", content: input.text }]
-  const deadline = Date.now() + TOTAL_BUDGET_MS
   let usage = EMPTY_USAGE
   const seenSlugs = new Set<string>([...input.text.matchAll(SLUG_PATTERN)].map((m) => m[0]))
   const repeatGuard = new RepeatGuard()
@@ -91,7 +95,7 @@ async function runAgentCore(input: AgentInput, trace: Trace): Promise<AgentRunRe
     try {
       response = await trace.span(`llm.step${step}`, () => withRetry(
         () =>
-          withDeadline(remainingMs(deadline), (signal) =>
+          withDeadline(remainingMs(workDeadline), (signal) =>
             client.messages.create({
               model: cfg.model,
               max_tokens: 1024,
@@ -154,7 +158,20 @@ async function runAgentCore(input: AgentInput, trace: Trace): Promise<AgentRunRe
         trace.emit({ chatId: input.chatId, steps: step, model: cfg.model, promptHash: promptHash(systemPrompt), toolsHash: toolsHash(adminTools), usage, costUsd: estimateCost(cfg.model, usage), outcome: "repeated_tool_call", tool: call.name })
         return { reply, steps: step, usage, seenSlugs: [...seenSlugs] }
       }
-      const resultJson = await trace.span(`tool.${call.name}`, () => executeTool(ctx, call.name, call.input))
+      let resultJson: string
+      try {
+        resultJson = await trace.span(`tool.${call.name}`, () =>
+          withDeadline(remainingMs(workDeadline), () => executeTool(ctx, call.name, call.input)),
+        )
+      } catch (err) {
+        if (err instanceof DeadlineError) {
+          const reply = "Stopped early: the time budget (26s) was reached. Try a simpler or more specific question."
+          console.warn(`chat ${input.chatId} stopped: time budget reached before tool ${call.name}`)
+          trace.emit({ chatId: input.chatId, steps: step, model: cfg.model, usage, costUsd: estimateCost(cfg.model, usage), outcome: "deadline" })
+          return { reply, steps: step, usage, seenSlugs: [...seenSlugs] }
+        }
+        resultJson = await executeTool(ctx, call.name, call.input)
+      }
       for (const match of resultJson.matchAll(/"slug"\s*:\s*"([^"]+)"/g)) seenSlugs.add(match[1])
       results.push({
         type: "tool_result",
@@ -164,6 +181,12 @@ async function runAgentCore(input: AgentInput, trace: Trace): Promise<AgentRunRe
     }
     messages.push({ role: "user", content: results })
     if (step >= 3) maskOldToolResults(messages, 2)
+    if (Date.now() >= workDeadline) {
+      const reply = "Stopped early: the time budget (26s) was reached. Try a simpler or more specific question."
+      console.warn(`chat ${input.chatId} stopped: time budget reached after tools at step ${step}`)
+      trace.emit({ chatId: input.chatId, steps: step, model: cfg.model, usage, costUsd: estimateCost(cfg.model, usage), outcome: "deadline" })
+      return { reply, steps: step, usage, seenSlugs: [...seenSlugs] }
+    }
     console.log(
       `chat ${input.chatId} step ${step}: ${toolCalls.map((c) => c.name).join(", ")} | in ${response.usage.input_tokens} out ${response.usage.output_tokens}`,
     )
@@ -188,10 +211,7 @@ async function executeTool(ctx: ToolContext, name: string, input: unknown): Prom
 
   try {
     const result = await runTool(ctx, name, input)
-    const json = JSON.stringify(result)
-    return json.length > MAX_TOOL_RESULT_CHARS
-      ? `${json.slice(0, MAX_TOOL_RESULT_CHARS)}... (truncated)`
-      : json
+    return serializeToolResult(result)
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
     return `Error: ${message}`

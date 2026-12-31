@@ -2,6 +2,7 @@ import { estimateCost, type Usage } from "../ai/cost.js";
 
 export const MAX_STEPS = 8;
 export const TOTAL_BUDGET_MS = 26_000;
+export const REPLY_RESERVE_MS = 4_000;
 export const MAX_COST_USD = 0.02;
 export const MAX_TOTAL_TOKENS = 50_000;
 

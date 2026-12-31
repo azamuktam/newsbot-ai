@@ -12,6 +12,7 @@ import { decidePost, POST_COOLDOWN_MS } from "../src/poster/cooldown.js";
 import { buildCaption } from "../src/poster/poster.js";
 import { getChannel } from "../src/db/state.js";
 import { escapeHtml, truncatePlain } from "../src/utils/html.js";
+import { DeadlineError, withDeadline } from "../src/utils/deadline.js";
 
 const getChannelMock = vi.mocked(getChannel);
 
@@ -67,6 +68,33 @@ describe("reciprocalRankFusion", () => {
   });
 });
 
+describe("withDeadline", () => {
+  it("normalizes SDK abort errors into DeadlineError", async () => {
+    const err = await withDeadline(5, () =>
+      new Promise((_, reject) => {
+        setTimeout(() => {
+          reject(Object.assign(new Error("Request was aborted."), { name: "APIUserAbortError" }));
+        }, 20);
+      }),
+    ).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(DeadlineError);
+  });
+
+  it("passes non-deadline errors through unchanged", async () => {
+    const original = new Error("boom");
+    await expect(withDeadline(1000, () => Promise.reject(original))).rejects.toBe(original);
+  });
+
+  it("rejects even when the wrapped function ignores the abort signal", async () => {
+    const started = Date.now();
+    await expect(withDeadline(20, () => new Promise(() => {}))).rejects.toBeInstanceOf(DeadlineError);
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+});
+
 describe("buildCaption", () => {
   const channel = { id: "@acta_world_news", name: "World news" };
   const now = new Date("2026-01-01T12:00:00Z").getTime();
@@ -88,6 +116,21 @@ describe("buildCaption", () => {
     expect(buildCaption("Head", "Body", channel)).toBe(
       '<b>Head</b>\n\nBody\n\n<a href="https://t.me/acta_world_news">World news</a>',
     );
+  });
+
+  it("turns literal backslash-n into real newlines", () => {
+    const caption = buildCaption("Head", "First paragraph.\\n\\nSecond paragraph.", channel);
+    expect(caption).toBe(
+      '<b>Head</b>\n\nFirst paragraph.\n\nSecond paragraph.\n\n<a href="https://t.me/acta_world_news">World news</a>',
+    );
+    expect(caption).not.toContain("\\n");
+  });
+
+  it("normalizes double-escaped and CRLF newline sequences", () => {
+    const caption = buildCaption("Head\\nLine", "A\\\\n\\\\nB\\r\\nC", channel);
+    expect(caption).toContain("<b>Head Line</b>");
+    expect(caption).toContain("A\n\nB\nC");
+    expect(caption).not.toContain("\\n");
   });
 
   it("decidePost uses 50 minute cooldown", () => {
