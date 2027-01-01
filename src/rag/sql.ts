@@ -76,10 +76,11 @@ async function dataApiQuery(sqlText: string, params: unknown[], options: QueryOp
   // DatabaseResumingException while it wakes up (~10-30s), so wait and retry
   // within the caller's deadline instead of failing the tool call.
   const maxResumeWaitMs = 25_000;
-  let waitedMs = 0;
+  const resumeStartedAt = Date.now();
   let out;
   for (;;) {
-    const remaining = options.deadline ? options.deadline - Date.now() : Infinity;
+    const now = Date.now();
+    const remaining = options.deadline ? options.deadline - now : Infinity;
     if (remaining <= 0) throw new DeadlineError(0);
     try {
       const sendOptions = Number.isFinite(remaining)
@@ -93,13 +94,13 @@ async function dataApiQuery(sqlText: string, params: unknown[], options: QueryOp
       const message = err instanceof Error ? err.message : String(err);
       const resuming =
         name === "DatabaseResumingException" || /resuming after being auto-paused/i.test(message);
-      if (!resuming || waitedMs >= maxResumeWaitMs) throw err;
-      const budget = options.deadline ? options.deadline - Date.now() : Infinity;
-      const wait = Math.min(2000, budget);
-      if (wait <= 0) throw new DeadlineError(0);
-      console.error(`Aurora resuming; waiting ${wait}ms (${waitedMs}ms waited so far)`);
+      const elapsedMs = Date.now() - resumeStartedAt;
+      if (!resuming || elapsedMs >= maxResumeWaitMs) throw err;
+      const remainingBudget = options.deadline ? options.deadline - Date.now() : Infinity;
+      const wait = Math.min(2000, maxResumeWaitMs - elapsedMs, remainingBudget);
+      if (wait <= 0) throw err;
+      console.error(`Aurora resuming; waiting ${wait}ms (${elapsedMs}ms waited so far)`);
       await new Promise((resolve) => setTimeout(resolve, wait));
-      waitedMs += wait;
     }
   }
 
