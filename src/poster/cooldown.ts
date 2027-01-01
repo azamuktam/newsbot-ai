@@ -96,8 +96,9 @@ export async function reservePostingSlot(
     ":slotUntil": slotUntil,
     ":now": nowStr,
     ":cooldownCutoff": cooldownCutoff,
+    ":slotBypassed": false,
   };
-  let update = "SET slotOwner = :owner, slotUntil = :slotUntil, slotBypassed = :false";
+  let update = "SET slotOwner = :owner, slotUntil = :slotUntil, slotBypassed = :slotBypassed";
 
   if (options.manual) {
     condition = slotFree;
@@ -106,8 +107,9 @@ export async function reservePostingSlot(
       `${slotFree} AND lastPostedAt > :cooldownCutoff AND ` +
       "(attribute_not_exists(lastCooldownBypassAt) OR lastCooldownBypassAt <= :bypassCutoff)";
     values[":bypassCutoff"] = bypassCutoff;
+    values[":slotBypassed"] = true;
     update =
-      "SET slotOwner = :owner, slotUntil = :slotUntil, slotBypassed = :true, lastCooldownBypassAt = :now";
+      "SET slotOwner = :owner, slotUntil = :slotUntil, slotBypassed = :slotBypassed, lastCooldownBypassAt = :now";
   } else {
     condition = `${slotFree} AND (attribute_not_exists(lastPostedAt) OR lastPostedAt <= :cooldownCutoff)`;
   }

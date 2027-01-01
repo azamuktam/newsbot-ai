@@ -20,6 +20,18 @@ const now = new Date("2026-06-01T12:00:00Z");
 const recent = new Date(now.getTime() - 10 * 60 * 1000).toISOString().slice(0, 19) + "Z";
 const old = new Date(now.getTime() - POST_COOLDOWN_MS - 60_000).toISOString().slice(0, 19) + "Z";
 
+function expectExpressionPlaceholdersDefined(input: {
+  UpdateExpression?: string;
+  ConditionExpression?: string;
+  ExpressionAttributeValues?: Record<string, unknown>;
+}) {
+  const expressions = `${input.UpdateExpression ?? ""} ${input.ConditionExpression ?? ""}`;
+  const placeholders = new Set([...expressions.matchAll(/:[A-Za-z0-9_]+/g)].map((match) => match[0]));
+  for (const placeholder of placeholders) {
+    expect(input.ExpressionAttributeValues, `missing value for ${placeholder}`).toHaveProperty(placeholder);
+  }
+}
+
 describe("atomic posting slot reservation", () => {
   beforeEach(() => {
     sendMock.mockReset();
@@ -41,6 +53,8 @@ describe("atomic posting slot reservation", () => {
     expect(input.ConditionExpression).toContain("lastCooldownBypassAt");
     expect(input.UpdateExpression).toContain("lastCooldownBypassAt = :now");
     expect(input.ExpressionAttributeValues[":owner"]).toBe("owner-1");
+    expect(input.ExpressionAttributeValues[":slotBypassed"]).toBe(true);
+    expectExpressionPlaceholdersDefined(input);
   });
 
   it("second concurrent invocation loses the conditional write", async () => {
@@ -62,6 +76,8 @@ describe("atomic posting slot reservation", () => {
     const input = sendMock.mock.calls[0][0].input;
     expect(input.ConditionExpression).not.toContain("cooldownCutoff");
     expect(input.UpdateExpression).not.toContain("lastCooldownBypassAt");
+    expect(input.ExpressionAttributeValues[":slotBypassed"]).toBe(false);
+    expectExpressionPlaceholdersDefined(input);
   });
 
   it("normal reservation succeeds only when cooldown elapsed and slot is free", async () => {
@@ -70,6 +86,8 @@ describe("atomic posting slot reservation", () => {
     expect(res.acquired).toBe(true);
     const input = sendMock.mock.calls[0][0].input;
     expect(input.ConditionExpression).toContain("attribute_not_exists(lastPostedAt) OR lastPostedAt <= :cooldownCutoff");
+    expect(input.ExpressionAttributeValues[":slotBypassed"]).toBe(false);
+    expectExpressionPlaceholdersDefined(input);
   });
 
   it("completePostingSlot sets lastPostedAt and clears the slot only for the owner", async () => {
