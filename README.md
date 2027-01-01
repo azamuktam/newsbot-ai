@@ -2,8 +2,6 @@
 
 A production Telegram news pipeline and read-only admin agent in TypeScript on AWS: fetch RSS news, score and summarize articles with LLMs, embed and deduplicate them with pgvector, post to a Telegram channel with cooldown and admin approval, and answer questions about the archive through a bounded tool-calling agent.
 
-> **Private repo:** source is private. Access can be given on request (interviewers/reviewers) — contact me at [GitHub](https://github.com/azamuktam).
-
 ## What it does
 
 - **Fetch:** BBC, Guardian and Sky News RSS → cleaned drafts in DynamoDB (slug normalization, entity decoding, size/SSRF guards, 23 h staleness cutoff, conditional writes).
@@ -68,7 +66,7 @@ Requirements: Node.js 22+, Docker (for pgvector), AWS credentials with DynamoDB/
 ```bash
 npm install
 npm run typecheck        # npx tsc --noEmit
-npm test                 # vitest (84 tests, no AWS/network needed)
+npm test                 # vitest (117 tests, no AWS/network needed)
 npm run admin "show 3 draft articles"   # local admin agent run (needs env + SSM)
 
 docker compose up -d     # local pgvector on :5433
@@ -88,9 +86,12 @@ npm run mcp              # read-only MCP server over stdio
 ```bash
 sam validate
 make deploy ADMIN_CHAT_IDS=<chat_id> ADMIN_WEBHOOK_SECRET=<secret> \
+  DB_VPC_ID=<vpc-id> DB_SUBNET_IDS=<subnet-a>,<subnet-b> \
   FETCH_SCHEDULE=true SCORE_SCHEDULE=true POSTER_SCHEDULE=true
 make set-webhook ADMIN_BOT_TOKEN=<token> ADMIN_WEBHOOK_SECRET=<secret>   # Telegram webhook (message + callback_query)
 ```
+
+`CreateDatabase=true` by default and creates the Aurora cluster in the VPC/subnets supplied by `DB_VPC_ID` and `DB_SUBNET_IDS` (two AZs). Set `CREATE_DATABASE=false` and pass existing `RDS_CLUSTER_ARN` / `RDS_SECRET_ARN` to reuse an existing pgvector database.
 
 Stack `newsbot-admin` creates Lambda functions (Fetch, Score, Poster, Reconciler, AdminAgent), Aurora Serverless v2 PostgreSQL + pgvector, RDS Data API access and SSM secret reads. Secrets live in SSM (`/newsbot/*`), not in the repo.
 

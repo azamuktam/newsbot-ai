@@ -57,12 +57,12 @@ Parameters:
     Description: Create Aurora Serverless v2 pgvector cluster in this stack
   DbVpcId:
     Type: String
-    Default: vpc-REDACTED
-    Description: Default VPC us-east-1 (used when CreateDatabase=true)
+    Default: ""
+    Description: VPC ID for the Aurora database (required when CreateDatabase=true)
   DbSubnetIds:
-    Type: CommaDelimitedList
-    Default: subnet-REDACTED-1,subnet-REDACTED-2
-    Description: Default VPC subnets in two AZs
+    Type: String
+    Default: ""
+    Description: Comma-separated subnet IDs in two AZs for Aurora (required when CreateDatabase=true)
   DbName:
     Type: String
     Default: newsbot
@@ -417,7 +417,7 @@ Resources:
     Condition: CreateDb
     Properties:
       DBSubnetGroupDescription: Newsbot Aurora pgvector subnets
-      SubnetIds: !Ref DbSubnetIds
+      SubnetIds: !Split [",", !Ref DbSubnetIds]
 
   NewsbotDbSecurityGroup:
     Type: AWS::EC2::SecurityGroup

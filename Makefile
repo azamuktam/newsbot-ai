@@ -11,6 +11,8 @@ AWS := aws $(if $(PROFILE),--profile $(PROFILE),)
 #   make deploy ADMIN_CHAT_IDS=123456789 ADMIN_WEBHOOK_SECRET=...
 ADMIN_CHAT_IDS ?=
 ADMIN_WEBHOOK_SECRET ?=
+DB_VPC_ID ?=
+DB_SUBNET_IDS ?=
 RDS_CLUSTER_ARN ?=
 RDS_SECRET_ARN ?=
 RDS_DATABASE ?=
@@ -44,6 +46,8 @@ deploy: build ## Deploy the admin agent stack (needs ADMIN_CHAT_IDS, ADMIN_WEBHO
 		--parameter-overrides \
 			AdminChatIds=$(ADMIN_CHAT_IDS) \
 			AdminWebhookSecret=$(ADMIN_WEBHOOK_SECRET) \
+			$(if $(DB_VPC_ID),DbVpcId=$(DB_VPC_ID)) \
+			$(if $(DB_SUBNET_IDS),DbSubnetIds=$(DB_SUBNET_IDS)) \
 			$(if $(RDS_CLUSTER_ARN),RdsClusterArn=$(RDS_CLUSTER_ARN)) \
 			$(if $(RDS_SECRET_ARN),RdsSecretArn=$(RDS_SECRET_ARN)) \
 			$(if $(RDS_DATABASE),RdsDatabase=$(RDS_DATABASE)) \

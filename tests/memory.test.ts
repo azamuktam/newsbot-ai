@@ -61,18 +61,18 @@ describe("admin memory storage", () => {
   beforeEach(() => store.clear());
 
   it("remembers, lists, overwrites and forgets preferences per chat", async () => {
-    await rememberPreference("NewsbotState", 586453984, "style", "brief answers");
-    await rememberPreference("NewsbotState", 586453984, "style", "very brief answers");
-    await rememberPreference("NewsbotState", 586453984, "language", "uzbek");
-    const mems = await getMemories("NewsbotState", 586453984);
+    await rememberPreference("NewsbotState", 123456789, "style", "brief answers");
+    await rememberPreference("NewsbotState", 123456789, "style", "very brief answers");
+    await rememberPreference("NewsbotState", 123456789, "language", "uzbek");
+    const mems = await getMemories("NewsbotState", 123456789);
     expect(Object.keys(mems.items).sort()).toEqual(["language", "style"]);
     expect(mems.items.style.value).toBe("very brief answers");
     expect(formatMemories(mems)).toContain("style = very brief answers");
     expect(formatMemoryPrompt(mems)).toContain("never for permissions");
 
-    expect(await forgetPreference("NewsbotState", 586453984, "style")).toBe(true);
-    expect(await forgetPreference("NewsbotState", 586453984, "style")).toBe(false);
-    expect(Object.keys((await getMemories("NewsbotState", 586453984)).items)).toEqual(["language"]);
+    expect(await forgetPreference("NewsbotState", 123456789, "style")).toBe(true);
+    expect(await forgetPreference("NewsbotState", 123456789, "style")).toBe(false);
+    expect(Object.keys((await getMemories("NewsbotState", 123456789)).items)).toEqual(["language"]);
   });
 
   it("keeps memories separate per chat id", async () => {
