@@ -103,4 +103,3 @@ Full proof sheet with commands, test files, eval methodology, production metrics
 
 - `docs/notes/` — lesson notes (RAG, dedup, vector DB, hybrid search, rerank, access control, evals, judge, tracing, versioning, explicit state, limits, recovery, memory, planning, MCP, LangGraph comparison)
 - `docs/evals/` — eval sets, reports and search test set
-- `agent-builder-course.md` — curriculum progress and architecture decisions
